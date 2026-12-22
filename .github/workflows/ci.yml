@@ -74,7 +74,7 @@ jobs:
       - name: Python syntax check
         run: python3 -m py_compile scripts/tree-manifest.py
       - name: Shell syntax check
-        run: bash -n scripts/push-data-image
+        run: sh -n scripts/push-data-image
 
   ci-gate:
     name: ci-gate

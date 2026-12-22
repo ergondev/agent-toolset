@@ -8,16 +8,16 @@ import (
 	"testing"
 )
 
-// The unreal manifest drops every `Intermediate` folder (host build output) but keeps the precompiled rules
-// assemblies that UnrealBuildTool needs in an installed engine. The test proves both sides.
+// The toolchain manifest drops every `Intermediate` folder (host build output) but keeps the precompiled rules
+// assemblies that BuildTool needs in an installed SDK. The test proves both sides.
 func TestIncludeWinsOverExcludeOnlyForItsOwnPath(t *testing.T) {
 	root := t.TempDir()
 	files := []string{
-		"Engine/Binaries/Linux/UnrealEditor",
+		"Engine/Binaries/Linux/AppRuntime",
 		"Engine/Build/InstalledBuild.txt",
-		"Engine/Intermediate/Build/BuildRules/UE5Rules.dll",
-		"Engine/Intermediate/Build/BuildRules/UE5ProgramRules.dll",
-		"Engine/Intermediate/Build/BuildRules/UE5RulesManifest.json",
+		"Engine/Intermediate/Build/BuildRules/AppRules.dll",
+		"Engine/Intermediate/Build/BuildRules/ProgramRules.dll",
+		"Engine/Intermediate/Build/BuildRules/RulesManifest.json",
 		"Engine/Intermediate/Build/BuildRulesOld/x.dll", // sibling with the same name prefix: not under the include
 		"Engine/Intermediate/Build/Linux/x.bin",
 		"Engine/Intermediate/Build/note.txt", // a file in a folder above the include
@@ -47,11 +47,11 @@ func TestIncludeWinsOverExcludeOnlyForItsOwnPath(t *testing.T) {
 		kept = append(kept, l.files...)
 	}
 	want := []string{
-		"Engine/Binaries/Linux/UnrealEditor",
+		"Engine/Binaries/Linux/AppRuntime",
 		"Engine/Build/InstalledBuild.txt",
-		"Engine/Intermediate/Build/BuildRules/UE5ProgramRules.dll",
-		"Engine/Intermediate/Build/BuildRules/UE5Rules.dll",
-		"Engine/Intermediate/Build/BuildRules/UE5RulesManifest.json",
+		"Engine/Intermediate/Build/BuildRules/AppRules.dll",
+		"Engine/Intermediate/Build/BuildRules/ProgramRules.dll",
+		"Engine/Intermediate/Build/BuildRules/RulesManifest.json",
 	}
 	sort.Strings(kept)
 	if !reflect.DeepEqual(kept, want) {
@@ -60,7 +60,7 @@ func TestIncludeWinsOverExcludeOnlyForItsOwnPath(t *testing.T) {
 }
 
 func TestWithoutIncludeEveryIntermediatePathIsDropped(t *testing.T) {
-	for _, rel := range []string{"Engine/Intermediate", "Engine/Intermediate/Build/BuildRules/UE5Rules.dll"} {
+	for _, rel := range []string{"Engine/Intermediate", "Engine/Intermediate/Build/BuildRules/AppRules.dll"} {
 		if drop, _ := skipped(rel, false, &manifestRules{excludes: []string{"Intermediate"}}); !drop {
 			t.Errorf("%s must be dropped with no include", rel)
 		}

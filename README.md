@@ -43,7 +43,7 @@ DRY_RUN=1 WORK=/path/to/work \
 ./data-images layer -spec ./layers/example/layer.yaml -work /path/to/work -registry ghcr.io/example
 ```
 
-Use `-dry-run` to write `layer-<name>.tar` into `-work` and print its digest without pushing.
+Use `-dry-run` to stream from the staged tree and print its digest without pushing; add `-out FILE` to also write a tar file.
 
 ### Append a delta layer by digest
 

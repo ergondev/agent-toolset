@@ -3,7 +3,7 @@
 // and writes a new tag of the target image: the layers of the base image and the artefact layer on top. The big blobs are not
 // copied through the runner: the registry mounts the layer blob from the artefact repository into the target repository.
 //
-//	data-images append -spec <engine-rules/<tag>.yaml> [-list <files.tsv.xz>] [-registry HOST] [-insecure] [-dry-run]
+//	data-images append -spec <layer-rules/<tag>.yaml> [-list <files.tsv.xz>] [-registry HOST] [-insecure] [-dry-run]
 //
 // What it checks, and what each check stops:
 //   - the base is named by digest, and the artefact is named by digest (a tag could move);
@@ -11,7 +11,7 @@
 //   - the committed list (name, size, CRC-32 per file) has the pinned SHA-256, file count and byte count;
 //   - the layer blob is read once: its SHA-256 equals the layer digest, the SHA-256 of the tar equals the diff ID, every tar entry is a
 //     listed file with the listed size and CRC-32 (or a folder above one), the owner is 1000:1000 and the modes are 0755 and 0644,
-//     and every listed file is there once. Per-file SHA-256 values are not pinned: the CRC-32 comes from Epic's zip, and the layer
+//     and every listed file is there once. Per-file SHA-256 values are not pinned: the CRC-32 comes from the upstream archive, and the layer
 //     digest pins the whole content;
 //   - the result is an OCI image manifest with the base layers first and exactly one new layer (the pinned one), valid as an image
 //     volume (checked without reading the base layers);
@@ -56,7 +56,7 @@ var (
 )
 
 type appendSpec struct {
-	Base     string `yaml:"base"` // repo:tag@sha256:<digest> of the published engine image
+	Base     string `yaml:"base"` // repo:tag@sha256:<digest> of the published base image
 	Tag      string `yaml:"tag"`  // the new tag, in the repository of the base
 	Artefact struct {
 		Repository string `yaml:"repository"` // the repository of the artefact, in the registry of the base
@@ -148,7 +148,7 @@ func (s *appendSpec) refs(registryHost string, insecure bool) (base, art name.Di
 	return
 }
 
-// listEntry is one line of the committed list: the file name, its size and its CRC-32 in Epic's zip.
+// listEntry is one line of the committed list: the file name, its size and its CRC-32 in the upstream archive.
 type listEntry struct {
 	size int64
 	crc  uint32

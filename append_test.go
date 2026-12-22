@@ -35,9 +35,9 @@ func hexSum(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(
 
 // layerFiles are the files of the synthetic layer.
 var layerFiles = map[string]string{
-	"Engine/Intermediate/Build/BuildRules/UE5Rules.dll":                          "rules dll bytes",
-	"Engine/Intermediate/Build/Linux/UnrealEditor/Inc/Core/UHT/Core.generated.h": "#pragma once\n",
-	"Engine/Source/Developer/DerivedDataCache/DerivedDataCache.Build.cs":         "using UnrealBuildTool;\n",
+	"Engine/Intermediate/Build/BuildRules/AppRules.dll":                         "rules dll bytes",
+	"Engine/Intermediate/Build/Linux/AppRuntime/Inc/Core/UHT/Core.generated.h":  "#pragma once\n",
+	"Engine/Source/Developer/DerivedDataCache/DerivedDataCache.Build.cs":        "using BuildTool;\n",
 }
 
 type tarOpts struct {
@@ -439,12 +439,12 @@ func TestVerifyLayerAcceptsTheGoodLayerAndRefusesEveryDeviation(t *testing.T) {
 	if err := check(tarOpts{}, nil); err != nil {
 		t.Fatalf("the good layer: %v", err)
 	}
-	someFile := "Engine/Intermediate/Build/BuildRules/UE5Rules.dll"
+	someFile := "Engine/Intermediate/Build/BuildRules/AppRules.dll"
 	cases := map[string]struct {
 		o tarOpts
 		m func(s *appendSpec)
 	}{
-		"a file that is not in the list":         {o: tarOpts{extra: []tar.Header{{Typeflag: tar.TypeReg, Name: "Engine/Binaries/Linux/UnrealEditor", Mode: 0o644}}}},
+		"a file that is not in the list":         {o: tarOpts{extra: []tar.Header{{Typeflag: tar.TypeReg, Name: "Engine/Binaries/Linux/AppRuntime", Mode: 0o644}}}},
 		"a path that escapes":                    {o: tarOpts{extra: []tar.Header{{Typeflag: tar.TypeReg, Name: "../../etc/x", Mode: 0o644}}}},
 		"a symlink":                              {o: tarOpts{extra: []tar.Header{{Typeflag: tar.TypeSymlink, Name: "Engine/Intermediate/link", Linkname: "/etc/passwd", Mode: 0o777}}}},
 		"a hard link":                            {o: tarOpts{extra: []tar.Header{{Typeflag: tar.TypeLink, Name: "Engine/Intermediate/h", Linkname: someFile, Mode: 0o644}}}},
@@ -532,7 +532,7 @@ func TestRunAppendDryRunPublishRerunAndNeverOverwrite(t *testing.T) {
 		t.Fatalf("rerun: %v", err)
 	}
 	// another layer under the same tag is refused
-	f.files = map[string]string{"Engine/Intermediate/Build/BuildRules/UE5Rules.dll": "other content"}
+	f.files = map[string]string{"Engine/Intermediate/Build/BuildRules/AppRules.dll": "other content"}
 	f.publishArtefact(tarOpts{})
 	f.write()
 	err = runAppend(f.args())

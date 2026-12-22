@@ -7,7 +7,7 @@
 #                   (uses scripts/tree-manifest.py: one layer per folder at --depth, default 1).
 #   push-data-image [--registry HOST] layer <layer.yaml>
 #                   Downloads the source, checks its SHA-256, and pushes layer-<name>:<version>.
-#                   With DRY_RUN=1 it writes $WORK/layer-<name>.tar and prints the digest.
+#                   With DRY_RUN=1 it streams from the staged tree without pushing, and writes a tar file only when -out FILE is supplied.
 #                   An existing tag is never overwritten.
 #
 # Options:
@@ -78,10 +78,11 @@ layer)
   [ "$#" -ge 1 ] || { echo "push-data-image: layer requires <layer.yaml>" >&2; exit 2; }
   spec="$1"
   if [ "${DRY_RUN:-}" = 1 ]; then
-    reg_args=""
-    [ -n "$REGISTRY" ] && reg_args="-registry $REGISTRY"
-    # shellcheck disable=SC2086
-    run_limited "$WORK/data-images" layer -spec "$spec" -work "$WORK" -dry-run $reg_args
+    set -- "$WORK/data-images" layer -spec "$spec" -work "$WORK" -dry-run
+    if [ -n "$REGISTRY" ]; then
+      set -- "$@" -registry "$REGISTRY"
+    fi
+    run_limited "$@"
   fi
   : "${REGISTRY:?set --registry HOST or OCI_REGISTRY (e.g. ghcr.io/example)}"
   run_limited "$WORK/data-images" layer -spec "$spec" -work "$WORK" -registry "$REGISTRY"

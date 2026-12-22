@@ -1,7 +1,7 @@
 package main
 
-// The `layer` and `layer-check` commands: build one software layer image from a layer.yaml (README of
-// agent-runtime/layers). The image is FROM scratch with exactly one tar layer, and the same input gives the same digest.
+// The `layer` and `layer-check` commands: build one software layer image from a layer.yaml spec
+// (agent-toolset). The image is FROM scratch with exactly one tar layer, and the same input gives the same digest.
 //
 //	data-images layer -spec layers/temurin-25/layer.yaml [-work DIR] [-dry-run [-check] [-out FILE]] [-registry HOST] [-insecure]
 //	data-images layer-check -spec layers/temurin-25/layer.yaml -tar FILE [-work DIR]
