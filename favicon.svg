@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <radialGradient id="at-bg" cx="35%" cy="28%" r="82%">
+      <stop offset="0%" stop-color="#1D2433"/>
+      <stop offset="55%" stop-color="#111622"/>
+      <stop offset="100%" stop-color="#090C13"/>
+    </radialGradient>
+    <linearGradient id="at-spec" x1="18" y1="18" x2="110" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3EE8C8"/>
+      <stop offset="35%" stop-color="#48B5E8"/>
+      <stop offset="70%" stop-color="#7C6CF0"/>
+      <stop offset="100%" stop-color="#D94BB5"/>
+    </linearGradient>
+    <pattern id="at-weave" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+      <rect width="6" height="12" fill="#FFFFFF" fill-opacity="0.038"/>
+      <rect x="6" width="6" height="12" fill="#000000" fill-opacity="0.06"/>
+    </pattern>
+    <filter id="at-grain" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.92" numOctaves="3" stitchTiles="stitch" result="n"/>
+      <feColorMatrix type="saturate" values="0" in="n" result="g"/>
+      <feComponentTransfer in="g" result="a">
+        <feFuncA type="linear" slope="0.075"/>
+      </feComponentTransfer>
+    </filter>
+    <filter id="at-glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="2.4" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="at-clip">
+      <rect x="4" y="4" width="120" height="120" rx="28"/>
+    </clipPath>
+    <linearGradient id="at-coral" x1="34" y1="30" x2="94" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FECDD3"/>
+      <stop offset="52%" stop-color="#FB7185"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#at-clip)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#at-bg)"/>
+    <rect x="4" y="4" width="120" height="120" fill="url(#at-weave)"/>
+    <rect x="4" y="4" width="120" height="120" fill="#FFFFFF" filter="url(#at-grain)"/>
+    <!-- Subtle dark inner vignette for matte depth -->
+    <rect x="6" y="6" width="116" height="116" rx="26" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1.5"/>
+    <g filter="url(#at-glow)">
+      <path d="M 28 45 L 64 27 L 100 45 L 64 63 Z" fill="url(#at-coral)" stroke="#FECDD3" stroke-width="3" stroke-linejoin="round"/>
+      <path d="M 28 69 L 64 87 L 100 69" stroke="url(#at-spec)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 28 89 L 64 107 L 100 89" stroke="url(#at-spec)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.82"/>
+      <circle cx="24" cy="69" r="7" fill="#0F141E" stroke="#3EE8C8" stroke-width="5.5"/>
+      <circle cx="104" cy="69" r="7" fill="#0F141E" stroke="#D94BB5" stroke-width="5.5"/>
+    </g>
+  </g>
+  <rect x="5" y="5" width="118" height="118" rx="27" stroke="#94A3B8" stroke-opacity="0.3" stroke-width="2"/>
+</svg>
