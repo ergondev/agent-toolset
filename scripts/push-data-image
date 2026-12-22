@@ -1,0 +1,113 @@
+#!/bin/sh
+# Build and push a data-only OCI image (no Docker, no BuildKit). See README.md.
+#
+# Usage:
+#   push-data-image [--registry HOST] tree  <dir> <repository> <tag> [--depth N] [--split PATH]... [--exclude GLOB]...
+#                   A plain directory tree as <registry>/<repository>:<tag>
+#                   (uses scripts/tree-manifest.py: one layer per folder at --depth, default 1).
+#   push-data-image [--registry HOST] layer <layer.yaml>
+#                   Downloads the source, checks its SHA-256, and pushes layer-<name>:<version>.
+#                   With DRY_RUN=1 it streams from the staged tree without pushing, and writes a tar file only when -out FILE is supplied.
+#                   An existing tag is never overwritten.
+#
+# Options:
+#   --registry HOST  Target OCI registry host (overrides OCI_REGISTRY / REGISTRY).
+#   -h, --help       Show this help text.
+#
+# Env:
+#   OCI_REGISTRY (or REGISTRY)  Target OCI registry host (required for push, or use --registry).
+#   WORK                        Scratch directory for manifests and build output (required).
+#   DRY_RUN=1                   List layers and write no image to the registry.
+#   REGISTRY_USER               Registry username (optional if anonymous or using Docker config).
+#   REGISTRY_PASSWORD           Registry password or token (optional if anonymous or using Docker config).
+#   JOBS                        Parallel layer upload count (default 2).
+#
+# Example:
+#   WORK=/path/to/work OCI_REGISTRY=ghcr.io/example \
+#     scripts/push-data-image tree ./my-assets data-image 1.0.0
+set -eu
+
+usage() {
+  sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+REGISTRY="${OCI_REGISTRY:-${REGISTRY:-}}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --registry)
+      [ "$#" -ge 2 ] || { echo "push-data-image: --registry requires a value" >&2; exit 2; }
+      REGISTRY="$2"
+      shift 2
+      ;;
+    --registry=*)
+      REGISTRY="${1#--registry=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(cd "$here/.." && pwd)
+cmd="${1:-}"
+[ -n "$cmd" ] || { usage >&2; exit 2; }
+shift
+
+: "${WORK:?set WORK to a writable scratch directory}"
+mkdir -p "$WORK"
+( cd "$repo_root" && go build -o "$WORK/data-images" . )
+
+run_limited() {
+  if command -v nice >/dev/null 2>&1; then
+    if command -v ionice >/dev/null 2>&1; then
+      exec nice -n 15 ionice -c3 "$@"
+    fi
+    exec nice -n 15 "$@"
+  fi
+  exec "$@"
+}
+
+case "$cmd" in
+layer)
+  [ "$#" -ge 1 ] || { echo "push-data-image: layer requires <layer.yaml>" >&2; exit 2; }
+  spec="$1"
+  if [ "${DRY_RUN:-}" = 1 ]; then
+    set -- "$WORK/data-images" layer -spec "$spec" -work "$WORK" -dry-run
+    if [ -n "$REGISTRY" ]; then
+      set -- "$@" -registry "$REGISTRY"
+    fi
+    run_limited "$@"
+  fi
+  : "${REGISTRY:?set --registry HOST or OCI_REGISTRY (e.g. ghcr.io/example)}"
+  run_limited "$WORK/data-images" layer -spec "$spec" -work "$WORK" -registry "$REGISTRY"
+  ;;
+tree)
+  [ "$#" -ge 3 ] || { echo "push-data-image: tree requires <dir> <repository> <tag>" >&2; exit 2; }
+  dir="$1"
+  repo="$2"
+  tag="$3"
+  shift 3
+  case "$repo" in *[!a-z0-9/._-]*|"") echo "push-data-image: bad repository name" >&2; exit 2 ;; esac
+  [ -d "$dir" ] || { echo "push-data-image: $dir is not a directory" >&2; exit 2; }
+  manifest="$WORK/$(echo "$repo" | tr / -).manifest"
+  python3 -I "$here/tree-manifest.py" "$dir" "$manifest" "$@"
+  if [ "${DRY_RUN:-}" = 1 ]; then
+    run_limited "$WORK/data-images" -root "$dir" -manifest "$manifest" -dry-run
+  fi
+  : "${REGISTRY:?set --registry HOST or OCI_REGISTRY (e.g. ghcr.io/example)}"
+  ref="$REGISTRY/$repo:$tag"
+  labels="org.opencontainers.image.title=$repo,org.opencontainers.image.version=$tag"
+  jobs="${JOBS:-2}"
+  run_limited "$WORK/data-images" -root "$dir" -manifest "$manifest" -ref "$ref" -label "$labels" -jobs "$jobs"
+  ;;
+*)
+  usage >&2
+  exit 2
+  ;;
+esac
