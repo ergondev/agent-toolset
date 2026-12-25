@@ -15,7 +15,7 @@ var (
 	toolsetNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
 	digestPinRe   = regexp.MustCompile(`@sha256:([0-9a-f]{64})$`)
 	envNameRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	ociDomainRe   = regexp.MustCompile(`^(?:localhost|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+)(?::[0-9]{1,5})?$`)
+	ociDomainRe   = regexp.MustCompile(`^(?:localhost|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*:[0-9]{1,5}|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+)$`)
 	ociPathCompRe = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._]|__|[-]*)[a-z0-9]+)*$`)
 	ociTagRe      = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 )
@@ -357,6 +357,69 @@ func CheckLayers(cat *Catalogue, names []string, defaults map[string]string, fix
 	return nil
 }
 
+// validateToolsetVolumesAndCache validates ts.ImageVolumes and ts.CachePath
+// against built-in protected mounts, catalogue fixed mounts, duplicates, and
+// pairwise mount overlaps, returning the list of taken mount paths and volume names.
+func validateToolsetVolumesAndCache(cat *Catalogue, label string, ts ToolsetSpec) (takenMounts []string, volNames map[string]struct{}, err error) {
+	volPrefix := cat.volumePrefix()
+	fixedMounts := cat.effectiveFixedMounts()
+	seenVol := make(map[string]struct{}, len(ts.ImageVolumes))
+	volNames = make(map[string]struct{}, len(ts.ImageVolumes))
+	takenMounts = make([]string, 0, len(ts.ImageVolumes)+1)
+
+	for i, iv := range ts.ImageVolumes {
+		if !isValidDNSLabel(iv.Name, VolumeNameMax) {
+			return nil, nil, fmt.Errorf("%simageVolumes[%d] name %q must be a lowercase DNS label", label, i, iv.Name)
+		}
+		fullVol := volPrefix + iv.Name
+		if !isValidDNSLabel(fullVol, VolumeNameMax) {
+			return nil, nil, fmt.Errorf("%simageVolumes[%d] full volume name %q must be a valid DNS label of at most %d characters", label, i, fullVol, VolumeNameMax)
+		}
+		if _, dup := seenVol[iv.Name]; dup {
+			return nil, nil, fmt.Errorf("%sduplicate imageVolume name %q", label, iv.Name)
+		}
+		seenVol[iv.Name] = struct{}{}
+		volNames[fullVol] = struct{}{}
+
+		if err := validateImageVolumeRef(iv.Reference); err != nil {
+			return nil, nil, fmt.Errorf("%simageVolumes[%d]: %w", label, i, err)
+		}
+		if err := validateAbsMountPath(iv.MountPath); err != nil {
+			return nil, nil, fmt.Errorf("%simageVolumes[%d] mountPath: %w", label, i, err)
+		}
+		for _, fm := range fixedMounts {
+			if pathsOverlap(iv.MountPath, fm) {
+				return nil, nil, fmt.Errorf("%simageVolume %q mountPath %q overlaps fixed mount %q", label, iv.Name, iv.MountPath, fm)
+			}
+		}
+		for _, prev := range takenMounts {
+			if pathsOverlap(iv.MountPath, prev) {
+				return nil, nil, fmt.Errorf("%simageVolume %q mountPath %q overlaps %q", label, iv.Name, iv.MountPath, prev)
+			}
+		}
+		takenMounts = append(takenMounts, iv.MountPath)
+	}
+
+	if ts.CachePath != "" {
+		if err := validateAbsMountPath(ts.CachePath); err != nil {
+			return nil, nil, fmt.Errorf("%scachePath: %w", label, err)
+		}
+		for _, fm := range fixedMounts {
+			if pathsOverlap(ts.CachePath, fm) {
+				return nil, nil, fmt.Errorf("%scachePath %q overlaps fixed mount %q", label, ts.CachePath, fm)
+			}
+		}
+		for _, prev := range takenMounts {
+			if pathsOverlap(ts.CachePath, prev) {
+				return nil, nil, fmt.Errorf("%scachePath %q overlaps %q", label, ts.CachePath, prev)
+			}
+		}
+		takenMounts = append(takenMounts, ts.CachePath)
+	}
+
+	return takenMounts, volNames, nil
+}
+
 // ValidateToolset validates a toolset name and its specification against the catalogue.
 func ValidateToolset(cat *Catalogue, name string, ts ToolsetSpec) error {
 	if cat == nil {
@@ -371,40 +434,10 @@ func ValidateToolset(cat *Catalogue, name string, ts ToolsetSpec) error {
 		return fmt.Errorf("toolset %q gpu %q must be one of \"\", \"none\", \"optional\", \"required\"", name, ts.GPU)
 	}
 
-	volPrefix := cat.volumePrefix()
-	fixedMounts := cat.effectiveFixedMounts()
-	seenVol := make(map[string]struct{}, len(ts.ImageVolumes))
-	takenMounts := make([]string, 0, len(ts.ImageVolumes)+1)
-
-	for i, iv := range ts.ImageVolumes {
-		if !isValidDNSLabel(iv.Name, VolumeNameMax) {
-			return fmt.Errorf("toolset %q imageVolumes[%d] name %q must be a lowercase DNS label", name, i, iv.Name)
-		}
-		if !isValidDNSLabel(volPrefix+iv.Name, VolumeNameMax) {
-			return fmt.Errorf("toolset %q imageVolumes[%d] full volume name %q must be a valid DNS label of at most %d characters", name, i, volPrefix+iv.Name, VolumeNameMax)
-		}
-		if _, dup := seenVol[iv.Name]; dup {
-			return fmt.Errorf("toolset %q duplicate imageVolume name %q", name, iv.Name)
-		}
-		seenVol[iv.Name] = struct{}{}
-
-		if err := validateImageVolumeRef(iv.Reference); err != nil {
-			return fmt.Errorf("toolset %q imageVolumes[%d]: %w", name, i, err)
-		}
-		if err := validateAbsMountPath(iv.MountPath); err != nil {
-			return fmt.Errorf("toolset %q imageVolumes[%d] mountPath: %w", name, i, err)
-		}
-		for _, fm := range fixedMounts {
-			if pathsOverlap(iv.MountPath, fm) {
-				return fmt.Errorf("toolset %q imageVolume %q mountPath %q overlaps fixed mount %q", name, iv.Name, iv.MountPath, fm)
-			}
-		}
-		for _, prev := range takenMounts {
-			if pathsOverlap(iv.MountPath, prev) {
-				return fmt.Errorf("toolset %q imageVolume %q mountPath %q overlaps %q", name, iv.Name, iv.MountPath, prev)
-			}
-		}
-		takenMounts = append(takenMounts, iv.MountPath)
+	label := fmt.Sprintf("toolset %q ", name)
+	takenMounts, volNames, err := validateToolsetVolumesAndCache(cat, label, ts)
+	if err != nil {
+		return err
 	}
 
 	for i, p := range ts.ImagePaths {
@@ -413,29 +446,18 @@ func ValidateToolset(cat *Catalogue, name string, ts ToolsetSpec) error {
 		}
 	}
 
-	if ts.CachePath != "" {
-		if err := validateAbsMountPath(ts.CachePath); err != nil {
-			return fmt.Errorf("toolset %q cachePath: %w", name, err)
-		}
-		for _, fm := range fixedMounts {
-			if pathsOverlap(ts.CachePath, fm) {
-				return fmt.Errorf("toolset %q cachePath %q overlaps fixed mount %q", name, ts.CachePath, fm)
-			}
-		}
-		for _, prev := range takenMounts {
-			if pathsOverlap(ts.CachePath, prev) {
-				return fmt.Errorf("toolset %q cachePath %q overlaps %q", name, ts.CachePath, prev)
-			}
-		}
-		takenMounts = append(takenMounts, ts.CachePath)
-	}
-
 	if err := validateBasePath(ts.BasePath); err != nil {
 		return fmt.Errorf("toolset %q: %w", name, err)
 	}
 
 	if err := CheckLayers(cat, ts.Layers, ts.Defaults, cat.FixedMounts, takenMounts); err != nil {
 		return fmt.Errorf("toolset %q: %w", name, err)
+	}
+	layerPrefix := cat.layerPrefix()
+	for _, lname := range ts.Layers {
+		if _, collides := volNames[layerPrefix+lname]; collides {
+			return fmt.Errorf("toolset %q layer %q volume name %q collides with imageVolume", name, lname, layerPrefix+lname)
+		}
 	}
 
 	reserved := cat.reservedEnvSet()

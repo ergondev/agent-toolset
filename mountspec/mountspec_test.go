@@ -509,4 +509,49 @@ func TestSecurityHardening(t *testing.T) {
 	if len(res.Volumes) != 2 || res.Volumes[0].Name != "toolset-assets" {
 		t.Fatalf("expected toolset-assets volume, got %+v", res.Volumes)
 	}
+
+	// R1: ComposeLayers rejects imageVolumes mounting over protected/fixed mounts, duplicates, and bad cachePath.
+	for _, badMount := range []string{"/etc", "/proc/self", "/var/run/secrets", "/workspace"} {
+		c := &Catalogue{FixedMounts: []string{"/workspace"}}
+		badTS := ToolsetSpec{
+			ImageVolumes: []ImageVolumeSpec{
+				{Name: "bad", Reference: "ghcr.io/example/x:1.0@sha256:" + digestA, MountPath: badMount},
+			},
+		}
+		if _, err := ComposeLayers(c, badTS, nil); err == nil || !strings.Contains(err.Error(), "overlaps fixed mount") {
+			t.Fatalf("expected ComposeLayers to reject imageVolume at %q, got %v", badMount, err)
+		}
+	}
+	dupVolTS := ToolsetSpec{
+		ImageVolumes: []ImageVolumeSpec{
+			{Name: "same", Reference: "ghcr.io/example/x:1.0@sha256:" + digestA, MountPath: "/opt/v1"},
+			{Name: "same", Reference: "ghcr.io/example/x:1.0@sha256:" + digestA, MountPath: "/opt/v2"},
+		},
+	}
+	if _, err := ComposeLayers(&Catalogue{}, dupVolTS, nil); err == nil || !strings.Contains(err.Error(), "duplicate imageVolume") {
+		t.Fatalf("expected duplicate imageVolume error, got %v", err)
+	}
+	if _, err := ComposeLayers(&Catalogue{}, ToolsetSpec{CachePath: "/etc/cache"}, nil); err == nil || !strings.Contains(err.Error(), "cachePath") {
+		t.Fatalf("expected protected cachePath error, got %v", err)
+	}
+
+	// R2: Volume name collision when layerPrefix == volumePrefix.
+	colCat := testCatalogue()
+	colCat.LayerPrefix = "shared-"
+	colCat.VolumePrefix = "shared-"
+	colTS := colCat.Toolsets["dev"]
+	colTS.ImageVolumes = []ImageVolumeSpec{
+		{Name: "foo", Reference: "ghcr.io/example/foo:1.0@sha256:" + digestA, MountPath: "/opt/other"},
+	}
+	if _, err := ComposeLayers(colCat, colTS, nil); err == nil || !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("expected volume name collision error, got %v", err)
+	}
+
+	// Single-label in-cluster registry with port (registry:5000/org/img) is accepted.
+	if err := ValidateLayer("incluster", LayerSpec{
+		Reference: "registry:5000/org/layer:1.0@sha256:" + digestA,
+		MountPath: "/opt/incluster",
+	}, nil); err != nil {
+		t.Fatalf("expected single-label registry:5000 to be valid, got: %v", err)
+	}
 }

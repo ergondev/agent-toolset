@@ -47,7 +47,10 @@ func ComposeLayers(cat *Catalogue, ts ToolsetSpec, extra []string) (*ComposeResu
 	}
 
 	all := append(slices.Clone(ts.Layers), extra...)
-	taken := takenMountsForToolset(ts)
+	taken, volNames, err := validateToolsetVolumesAndCache(cat, "", ts)
+	if err != nil {
+		return nil, err
+	}
 	if err := CheckLayers(cat, all, ts.Defaults, cat.FixedMounts, taken); err != nil {
 		return nil, err
 	}
@@ -55,11 +58,17 @@ func ComposeLayers(cat *Catalogue, ts ToolsetSpec, extra []string) (*ComposeResu
 		return nil, err
 	}
 
+	layerPrefix := cat.layerPrefix()
+	for _, name := range all {
+		if _, collides := volNames[layerPrefix+name]; collides {
+			return nil, errors.New("layer volume name collides with imageVolume: " + layerPrefix + name)
+		}
+	}
+
 	if len(all) == 0 && len(ts.ImageVolumes) == 0 && len(ts.Env) == 0 && ts.BasePath == "" {
 		return &ComposeResult{}, nil
 	}
 
-	layerPrefix := cat.layerPrefix()
 	volPrefix := cat.volumePrefix()
 	res := &ComposeResult{
 		Layers:       all,
@@ -71,15 +80,6 @@ func ComposeLayers(cat *Catalogue, ts ToolsetSpec, extra []string) (*ComposeResu
 	reserved := cat.reservedEnvSet()
 	for _, iv := range ts.ImageVolumes {
 		volName := volPrefix + iv.Name
-		if !isValidDNSLabel(volName, VolumeNameMax) {
-			return nil, errors.New("invalid imageVolume volume name: " + volName)
-		}
-		if err := validateImageVolumeRef(iv.Reference); err != nil {
-			return nil, err
-		}
-		if err := validateAbsMountPath(iv.MountPath); err != nil {
-			return nil, err
-		}
 		res.Volumes = append(res.Volumes, VolumeSpec{
 			Name: volName,
 			Image: ImageVolumeSource{
