@@ -102,4 +102,40 @@ func TestComposeCommand(t *testing.T) {
 	if err := run([]string{"compose", "-catalogue", catFile, "-toolset", "missing"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "unknown toolset") {
 		t.Fatalf("expected unknown toolset error, got %v", err)
 	}
+
+	// L5: Extra positional arguments rejected.
+	if err := run([]string{"compose", "-catalogue", catFile, "extra-arg"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected unexpected positional arguments error, got %v", err)
+	}
+}
+
+func TestStrictJSONDecoding(t *testing.T) {
+	dir := t.TempDir()
+	// M1: Unknown field rejected.
+	unknownField := filepath.Join(dir, "unknown.json")
+	if err := os.WriteFile(unknownField, []byte(`{"fixedMount":["/etc"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"validate", "-catalogue", unknownField}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("expected unknown field error, got %v", err)
+	}
+
+	// M1: Top-level null rejected.
+	nullFile := filepath.Join(dir, "null.json")
+	if err := os.WriteFile(nullFile, []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"validate", "-catalogue", nullFile}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "JSON object") {
+		t.Fatalf("expected JSON object error for null, got %v", err)
+	}
+
+	// M1: Trailing JSON rejected.
+	trailingFile := filepath.Join(dir, "trailing.json")
+	if err := os.WriteFile(trailingFile, []byte(`{} {}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"validate", "-catalogue", trailingFile}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "trailing data") {
+		t.Fatalf("expected trailing data error, got %v", err)
+	}
 }

@@ -299,7 +299,7 @@ func TestValidateToolset(t *testing.T) {
 	longVol.ImageVolumes = []ImageVolumeSpec{
 		{Name: strings.Repeat("v", 56), Reference: "ghcr.io/example/v:1", MountPath: "/opt/vol"},
 	}
-	if err := ValidateToolset(cat, "dev", longVol); err == nil || !strings.Contains(err.Error(), "exceeds 63") {
+	if err := ValidateToolset(cat, "dev", longVol); err == nil || !strings.Contains(err.Error(), "at most 63") {
 		t.Fatalf("expected volume length error, got: %v", err)
 	}
 
@@ -422,5 +422,91 @@ func TestComposeLayers(t *testing.T) {
 	wantPath2 := "/opt/foo/bin:/opt/foo/sbin:/opt/foobar/tools/bin:/custom/bin:/usr/bin"
 	if res2.Path != wantPath2 {
 		t.Fatalf("PATH without marker mismatch:\n got: %s\nwant: %s", res2.Path, wantPath2)
+	}
+}
+
+func TestSecurityHardening(t *testing.T) {
+	// M2: ComposeLayers validates unvalidated layers and session overlaps directly.
+	badCat := &Catalogue{
+		Layers: map[string]LayerSpec{
+			"evil": {
+				Reference: "evil:latest",
+				MountPath: "relative/../../x",
+				Path:      []string{"../../bin"},
+				Env:       map[string]string{"BAD=K": "v"},
+			},
+			"sys": {
+				Reference: "ghcr.io/example/sys:1.0@sha256:" + digestA,
+				MountPath: "/etc/evil",
+			},
+			"pathoverlap": {
+				Reference: "ghcr.io/example/po:1.0@sha256:" + digestA,
+				MountPath: "/usr/bin/extra",
+			},
+		},
+		DefaultBasePath: "/usr/bin:/bin",
+	}
+	if _, err := ComposeLayers(badCat, ToolsetSpec{Layers: []string{"evil"}}, nil); err == nil {
+		t.Fatal("expected ComposeLayers to reject unvalidated layer")
+	}
+	// M3: Built-in protected mounts (/etc, /proc, /sys, /dev, /run) even when FixedMounts is empty.
+	if _, err := ComposeLayers(badCat, ToolsetSpec{Layers: []string{"sys"}}, nil); err == nil || !strings.Contains(err.Error(), "protected system mount") {
+		t.Fatalf("expected protected system mount error, got: %v", err)
+	}
+	// M3: Built-in reserved env (PATH, LD_PRELOAD) even when ReservedEnv is empty.
+	if err := ValidateLayer("envtest", LayerSpec{
+		Reference: "ghcr.io/example/env:1.0@sha256:" + digestA,
+		MountPath: "/opt/envtest",
+		Env:       map[string]string{"LD_PRELOAD": "/evil.so"},
+	}, nil); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("expected built-in reserved env error, got: %v", err)
+	}
+	// M2: ComposeLayers checks session extra layer overlaps against base PATH.
+	if _, err := ComposeLayers(badCat, ToolsetSpec{}, []string{"pathoverlap"}); err == nil || !strings.Contains(err.Error(), "base PATH entry") {
+		t.Fatalf("expected base PATH overlap error, got: %v", err)
+	}
+
+	// M4: layerPrefix and volumePrefix validation.
+	prefCat := testCatalogue()
+	prefCat.LayerPrefix = "Bad_/"
+	if err := ValidateCatalogue(prefCat); err == nil || !strings.Contains(err.Error(), "layerPrefix") {
+		t.Fatalf("expected layerPrefix error, got: %v", err)
+	}
+	prefCat.LayerPrefix = strings.Repeat("p", 62)
+	if err := ValidateCatalogue(prefCat); err == nil || !strings.Contains(err.Error(), "63") {
+		t.Fatalf("expected volume length error for long layerPrefix, got: %v", err)
+	}
+
+	// M5: Strict OCI reference grammar rejects URL schemes, commas/at-signs in tags, double digests, control chars.
+	badRefs := []string{
+		"https://ghcr.io/example/x@sha256:" + digestA,
+		":@sha256:" + digestA,
+		"-/../..@sha256:" + digestA,
+		"ghcr.io/example/x:1,evil@9@sha256:" + digestA,
+		"ghcr.io/example/x@sha256:" + digestA + "@sha256:" + digestB,
+		"ghcr.io/example/x\x00@sha256:" + digestA,
+	}
+	for _, ref := range badRefs {
+		if err := ValidateLayer("ok", LayerSpec{Reference: ref, MountPath: "/opt/ok"}, nil); err == nil {
+			t.Fatalf("expected invalid OCI ref error for %q, got nil", ref)
+		}
+	}
+
+	// L2: Toolset env and imageVolumes are preserved by ComposeLayers.
+	cat := testCatalogue()
+	ts := cat.Toolsets["dev"]
+	ts.Env = map[string]string{"TS_FLAG": "1"}
+	ts.ImageVolumes = []ImageVolumeSpec{
+		{Name: "assets", Reference: "ghcr.io/example/assets:1.0@sha256:" + digestA, MountPath: "/opt/assets"},
+	}
+	res, err := ComposeLayers(cat, ts, nil)
+	if err != nil {
+		t.Fatalf("unexpected ComposeLayers error: %v", err)
+	}
+	if res.Env["TS_FLAG"] != "1" {
+		t.Fatalf("expected TS_FLAG=1 in ComposeResult.Env, got %v", res.Env)
+	}
+	if len(res.Volumes) != 2 || res.Volumes[0].Name != "toolset-assets" {
+		t.Fatalf("expected toolset-assets volume, got %+v", res.Volumes)
 	}
 }

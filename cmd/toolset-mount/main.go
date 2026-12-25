@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -39,13 +40,34 @@ func loadCatalogue(path string) (*mountspec.Catalogue, error) {
 	if path == "" {
 		return nil, errors.New("-catalogue is required")
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("read catalogue: %w", err)
 	}
+	defer f.Close()
+
+	limited := io.LimitReader(f, mountspec.MaxCatalogueBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, fmt.Errorf("read catalogue: %w", err)
+	}
+	if int64(len(data)) > mountspec.MaxCatalogueBytes {
+		return nil, fmt.Errorf("catalogue exceeds maximum size of %d bytes", mountspec.MaxCatalogueBytes)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("parse catalogue JSON: top-level value must be a JSON object")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
 	var cat mountspec.Catalogue
-	if err := json.Unmarshal(data, &cat); err != nil {
+	if err := dec.Decode(&cat); err != nil {
 		return nil, fmt.Errorf("parse catalogue JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("parse catalogue JSON: unexpected trailing data after top-level object")
 	}
 	return &cat, nil
 }
@@ -62,6 +84,9 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 	catPath := fs.String("catalogue", "", "path to catalogue JSON file")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 	cat, err := loadCatalogue(*catPath)
 	if err != nil {
@@ -99,6 +124,9 @@ func runCompose(args []string, stdout, stderr io.Writer) error {
 	layersCSV := fs.String("layer", "", "comma-separated session layers to attach")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 	cat, err := loadCatalogue(*catPath)
 	if err != nil {

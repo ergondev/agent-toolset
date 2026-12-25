@@ -24,7 +24,29 @@ const (
 
 	// PullPolicyIfNotPresent is the image pull policy used for read-only OCI image volumes.
 	PullPolicyIfNotPresent = "IfNotPresent"
+
+	// MaxCatalogueBytes caps CLI catalogue file reads (10 MiB).
+	MaxCatalogueBytes = 10 << 20
 )
+
+// BuiltInReservedEnv keys are always reserved regardless of Catalogue.ReservedEnv.
+var BuiltInReservedEnv = []string{
+	"PATH",
+	"LD_PRELOAD",
+	"LD_LIBRARY_PATH",
+	"LD_AUDIT",
+}
+
+// BuiltInProtectedMounts are core Linux system mount paths that layers and
+// toolset volumes must never overlap, even when Catalogue.FixedMounts is empty.
+var BuiltInProtectedMounts = []string{
+	"/proc",
+	"/sys",
+	"/dev",
+	"/etc",
+	"/run",
+	"/var/run",
+}
 
 // LayerSpec declares a single digest-pinned read-only OCI layer.
 type LayerSpec struct {
@@ -126,9 +148,23 @@ func (c *Catalogue) localBinMarker() string {
 }
 
 func (c *Catalogue) reservedEnvSet() map[string]struct{} {
-	set := make(map[string]struct{}, len(c.ReservedEnv))
-	for _, k := range c.ReservedEnv {
+	set := make(map[string]struct{}, len(BuiltInReservedEnv)+len(c.ReservedEnv))
+	for _, k := range BuiltInReservedEnv {
 		set[k] = struct{}{}
 	}
+	if c != nil {
+		for _, k := range c.ReservedEnv {
+			set[k] = struct{}{}
+		}
+	}
 	return set
+}
+
+func (c *Catalogue) effectiveFixedMounts() []string {
+	out := make([]string, 0, len(BuiltInProtectedMounts)+len(c.FixedMounts))
+	out = append(out, BuiltInProtectedMounts...)
+	if c != nil {
+		out = append(out, c.FixedMounts...)
+	}
+	return out
 }

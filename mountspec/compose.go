@@ -26,29 +26,72 @@ func LayerTag(reference string) string {
 	return "sha256-" + digestHex[:12]
 }
 
-// ComposeLayers builds the deterministic read-only OCI image volume specs,
-// volume mounts, environment map, PATH, and AgentLayers label for a toolset
-// plus any session extra layers.
+// ComposeLayers validates and builds the deterministic read-only OCI image
+// volume specs, volume mounts, environment map, PATH, and AgentLayers label
+// for a toolset plus any session extra layers.
 func ComposeLayers(cat *Catalogue, ts ToolsetSpec, extra []string) (*ComposeResult, error) {
 	if cat == nil {
 		return nil, errors.New("catalogue must not be nil")
 	}
-	all := append(slices.Clone(ts.Layers), extra...)
-	if len(all) == 0 {
-		return &ComposeResult{}, nil
+	if err := validateVolumePrefix("layerPrefix", cat.LayerPrefix); err != nil {
+		return nil, err
+	}
+	if err := validateVolumePrefix("volumePrefix", cat.VolumePrefix); err != nil {
+		return nil, err
+	}
+	if err := validateBasePath(ts.BasePath); err != nil {
+		return nil, err
+	}
+	if err := validateBasePath(cat.DefaultBasePath); err != nil {
+		return nil, err
 	}
 
+	all := append(slices.Clone(ts.Layers), extra...)
 	taken := takenMountsForToolset(ts)
 	if err := CheckLayers(cat, all, ts.Defaults, cat.FixedMounts, taken); err != nil {
 		return nil, err
 	}
+	if err := checkExtraLayerOverlaps(cat, ts, extra); err != nil {
+		return nil, err
+	}
+
+	if len(all) == 0 && len(ts.ImageVolumes) == 0 && len(ts.Env) == 0 && ts.BasePath == "" {
+		return &ComposeResult{}, nil
+	}
 
 	layerPrefix := cat.layerPrefix()
+	volPrefix := cat.volumePrefix()
 	res := &ComposeResult{
 		Layers:       all,
-		Volumes:      make([]VolumeSpec, 0, len(all)),
-		VolumeMounts: make([]VolumeMountSpec, 0, len(all)),
+		Volumes:      make([]VolumeSpec, 0, len(all)+len(ts.ImageVolumes)),
+		VolumeMounts: make([]VolumeMountSpec, 0, len(all)+len(ts.ImageVolumes)),
 		Env:          make(map[string]string),
+	}
+
+	reserved := cat.reservedEnvSet()
+	for _, iv := range ts.ImageVolumes {
+		volName := volPrefix + iv.Name
+		if !isValidDNSLabel(volName, VolumeNameMax) {
+			return nil, errors.New("invalid imageVolume volume name: " + volName)
+		}
+		if err := validateImageVolumeRef(iv.Reference); err != nil {
+			return nil, err
+		}
+		if err := validateAbsMountPath(iv.MountPath); err != nil {
+			return nil, err
+		}
+		res.Volumes = append(res.Volumes, VolumeSpec{
+			Name: volName,
+			Image: ImageVolumeSource{
+				Reference:  iv.Reference,
+				PullPolicy: PullPolicyIfNotPresent,
+			},
+		})
+		res.VolumeMounts = append(res.VolumeMounts, VolumeMountSpec{
+			Name:      volName,
+			MountPath: iv.MountPath,
+			ReadOnly:  true,
+		})
 	}
 
 	agentTags := make([]string, 0, len(all))
@@ -77,6 +120,22 @@ func ComposeLayers(cat *Catalogue, ts ToolsetSpec, extra []string) (*ComposeResu
 		layerName := ts.Defaults[k]
 		layer := cat.Layers[layerName]
 		res.Env[k] = strings.ReplaceAll(layer.Default[k], "${LAYER}", layer.MountPath)
+	}
+
+	for _, k := range sortedKeys(ts.Env) {
+		if !envNameRe.MatchString(k) {
+			return nil, errors.New("invalid toolset env key: " + k)
+		}
+		if _, isReserved := reserved[k]; isReserved {
+			return nil, errors.New("reserved toolset env key: " + k)
+		}
+		if strings.ContainsRune(ts.Env[k], '\x00') {
+			return nil, errors.New("toolset env value must not contain NUL: " + k)
+		}
+		if _, exists := res.Env[k]; exists {
+			return nil, errors.New("toolset env key clashes with layer or default env: " + k)
+		}
+		res.Env[k] = ts.Env[k]
 	}
 
 	var toolsetPaths []string
