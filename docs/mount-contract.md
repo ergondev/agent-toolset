@@ -1,0 +1,98 @@
+# Mount Contract Specification
+
+The `mountspec` package and `toolset-mount` CLI define a consumer-agnostic declarative contract for attaching read-only OCI image-volume layers to toolsets and sessions.
+
+## Concepts
+
+- **Layer (`LayerSpec`)**: A single immutable, digest-pinned OCI image (`@sha256:<64 lowercase hex>`) mounted read-only at a normalised absolute `mountPath`. Layers can export relative `path` entries, fixed `env` variables, and selectable `default` variables. Both `env` and `default` values support `${LAYER}` substitution with the layer's `mountPath`.
+- **Toolset (`ToolsetSpec`)**: A named combination of layers, `defaults` bindings (mapping an env key to the layer in the toolset that provides it), an optional `basePath`, optional `imageVolumes`, `imagePaths`, `cachePath`, `env`, and `gpu` mode (`""`, `"none"`, `"optional"`, or `"required"`).
+- **Catalogue (`Catalogue`)**: The root document containing `layers`, `toolsets`, `fixedMounts`, `runtimeImagePaths`, `defaultBasePath`, `localBinMarker` (default `"/usr/local/bin"`), `reservedEnv`, `layerPrefix` (default `"layer-"`), and `volumePrefix` (default `"toolset-"`).
+
+## Validation Rules
+
+- **Layer names**: Lowercase RFC 1123 DNS label (`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`), maximum 55 characters (`LayerNameMax`).
+- **Toolset names**: `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`, maximum 63 characters (`ToolsetNameMax`).
+- **Image volume names**: Lowercase DNS label where `len(volumePrefix + name) <= 63`.
+- **References**: Layer references must include a repository name and end with `@sha256:<64 lowercase hex>`.
+- **Paths**:
+  - `mountPath`, `cachePath`, `fixedMounts`, `runtimeImagePaths`, `imagePaths`, and `localBinMarker` must be normalised absolute paths without `:`, `..`, NUL, or trailing slashes, and must not be `/`.
+  - Layer `path` entries must be normalised relative paths without `:`, `..`, NUL, or leading `/`, and must not be `.`.
+  - Overlap checks treat identical paths and ancestor/descendant pairs (such as `/opt/foo` and `/opt/foo/bar`) as overlapping. Sibling prefixes (such as `/opt/foo` and `/opt/foobar`) do not overlap.
+- **Environment variables**:
+  - Keys must match `^[A-Za-z_][A-Za-z0-9_]*$`.
+  - Reserved keys listed in `reservedEnv` cannot be set by layers, defaults, or toolsets.
+  - A layer cannot define the same key in both `env` and `default`.
+  - Two layers attached together cannot own the same `env` key.
+  - A toolset `defaults` entry must name a layer present in the resolved layer list that offers that key in `default`, and must not clash with any layer `env` key.
+- **Session layers (`ResolveSessionLayers`)**:
+  - Deduplicates requested layer names while preserving order.
+  - Rejects extra layers whose `mountPath` overlaps `runtimeImagePaths`, toolset `imagePaths`, or any directory in the effective base `PATH`.
+
+## Deterministic `PATH` Precedence
+
+`ComposeLayers` builds `PATH` in the following order:
+
+1. Toolset layer `path` entries (joined with each layer's `mountPath`), in toolset list order.
+2. Effective base `PATH` entries up to and including `localBinMarker` (if present; otherwise none).
+3. Session extra layer `path` entries (joined with each layer's `mountPath`), in requested order.
+4. Remaining effective base `PATH` entries (or all of them if `localBinMarker` is absent).
+
+## Kubernetes OCI `image` Volume Mapping
+
+Each resolved layer produces:
+
+```json
+{
+  "volumes": [
+    {
+      "name": "layer-cli",
+      "image": {
+        "reference": "ghcr.io/example/layer-cli:1.0.0@sha256:0123...",
+        "pullPolicy": "IfNotPresent"
+      }
+    }
+  ],
+  "volumeMounts": [
+    {
+      "name": "layer-cli",
+      "mountPath": "/opt/cli",
+      "readOnly": true
+    }
+  ]
+}
+```
+
+The `agentLayers` summary lists every mounted layer in order as `<name>@<tag>` when the reference has a tag, or `<name>@sha256-<first 12 hex chars>` (19 characters total for the tag portion) when untagged.
+
+## Example Catalogue
+
+```json
+{
+  "layers": {
+    "cli": {
+      "reference": "ghcr.io/example/layer-cli:1.0.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "mountPath": "/opt/cli",
+      "path": ["bin"],
+      "env": {
+        "CLI_HOME": "${LAYER}"
+      },
+      "default": {
+        "TOOL_CONFIG": "${LAYER}/etc/default.conf"
+      }
+    }
+  },
+  "toolsets": {
+    "base": {
+      "layers": ["cli"],
+      "defaults": {
+        "TOOL_CONFIG": "cli"
+      },
+      "basePath": "/usr/local/bin:/usr/bin:/bin",
+      "gpu": "none"
+    }
+  },
+  "fixedMounts": ["/etc", "/var/run"],
+  "runtimeImagePaths": ["/usr/share"],
+  "reservedEnv": ["PATH", "HOME"]
+}
+```
