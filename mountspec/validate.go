@@ -1,0 +1,479 @@
+package mountspec
+
+import (
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+)
+
+var (
+	dnsLabelRe    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+	toolsetNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+	digestPinRe   = regexp.MustCompile(`@sha256:([0-9a-f]{64})$`)
+	envNameRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+func isValidDNSLabel(name string, maxLen int) bool {
+	return name != "" && len(name) <= maxLen && dnsLabelRe.MatchString(name)
+}
+
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAbsMountPath(p string) error {
+	if p == "" {
+		return errors.New("path must not be empty")
+	}
+	if strings.ContainsAny(p, ":\x00") {
+		return fmt.Errorf("path %q must not contain ':' or NUL", p)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("path %q must be absolute", p)
+	}
+	if hasDotDotSegment(p) {
+		return fmt.Errorf("path %q must not contain '..'", p)
+	}
+	if path.Clean(p) != p {
+		return fmt.Errorf("path %q must be normalised (expected %q)", p, path.Clean(p))
+	}
+	if p == "/" {
+		return errors.New("path must not be '/'")
+	}
+	return nil
+}
+
+func validateAbsPath(p string) error {
+	if p == "" {
+		return errors.New("path must not be empty")
+	}
+	if strings.ContainsAny(p, ":\x00") {
+		return fmt.Errorf("path %q must not contain ':' or NUL", p)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("path %q must be absolute", p)
+	}
+	if hasDotDotSegment(p) {
+		return fmt.Errorf("path %q must not contain '..'", p)
+	}
+	if path.Clean(p) != p {
+		return fmt.Errorf("path %q must be normalised (expected %q)", p, path.Clean(p))
+	}
+	return nil
+}
+
+func validateRelPath(p string) error {
+	if p == "" {
+		return errors.New("relative path must not be empty")
+	}
+	if strings.ContainsAny(p, ":\x00") {
+		return fmt.Errorf("relative path %q must not contain ':' or NUL", p)
+	}
+	if strings.HasPrefix(p, "/") {
+		return fmt.Errorf("relative path %q must not be absolute", p)
+	}
+	if hasDotDotSegment(p) {
+		return fmt.Errorf("relative path %q must not contain '..'", p)
+	}
+	if path.Clean(p) != p {
+		return fmt.Errorf("relative path %q must be normalised (expected %q)", p, path.Clean(p))
+	}
+	if p == "." {
+		return errors.New("relative path must not be '.'")
+	}
+	return nil
+}
+
+func validateBasePath(basePath string) error {
+	if basePath == "" {
+		return nil
+	}
+	for _, entry := range strings.Split(basePath, ":") {
+		if err := validateAbsPath(entry); err != nil {
+			return fmt.Errorf("invalid basePath entry: %w", err)
+		}
+	}
+	return nil
+}
+
+func validateDigestPinnedRef(ref string) error {
+	if ref == "" {
+		return errors.New("reference must not be empty")
+	}
+	if strings.ContainsAny(ref, " \t\r\n") {
+		return fmt.Errorf("reference %q must not contain whitespace", ref)
+	}
+	idx := digestPinRe.FindStringIndex(ref)
+	if idx == nil {
+		return fmt.Errorf("reference %q must end with @sha256:<64 lowercase hex>", ref)
+	}
+	if idx[0] == 0 {
+		return fmt.Errorf("reference %q must include a repository name before @sha256", ref)
+	}
+	return nil
+}
+
+// pathsOverlap reports whether two absolute paths are identical or one is an
+// ancestor of the other. Sibling prefixes such as /opt/foo and /opt/foobar do
+// not overlap.
+func pathsOverlap(a, b string) bool {
+	ca := path.Clean(a)
+	cb := path.Clean(b)
+	if ca == cb {
+		return true
+	}
+	if ca == "/" || cb == "/" {
+		return true
+	}
+	return strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// ValidateLayer validates a single layer name and its specification against
+// naming, digest pinning, path normalisation, and reserved environment rules.
+func ValidateLayer(name string, layer LayerSpec, reservedEnv map[string]struct{}) error {
+	if !isValidDNSLabel(name, LayerNameMax) {
+		return fmt.Errorf("layer name %q must be a lowercase DNS label of at most %d characters", name, LayerNameMax)
+	}
+	if err := validateDigestPinnedRef(layer.Reference); err != nil {
+		return fmt.Errorf("layer %q: %w", name, err)
+	}
+	if err := validateAbsMountPath(layer.MountPath); err != nil {
+		return fmt.Errorf("layer %q mountPath: %w", name, err)
+	}
+	for i, p := range layer.Path {
+		if err := validateRelPath(p); err != nil {
+			return fmt.Errorf("layer %q path[%d]: %w", name, i, err)
+		}
+	}
+	for _, k := range sortedKeys(layer.Env) {
+		if !envNameRe.MatchString(k) {
+			return fmt.Errorf("layer %q env key %q is not a valid environment variable name", name, k)
+		}
+		if _, reserved := reservedEnv[k]; reserved {
+			return fmt.Errorf("layer %q env key %q is reserved", name, k)
+		}
+	}
+	for _, k := range sortedKeys(layer.Default) {
+		if !envNameRe.MatchString(k) {
+			return fmt.Errorf("layer %q default key %q is not a valid environment variable name", name, k)
+		}
+		if _, reserved := reservedEnv[k]; reserved {
+			return fmt.Errorf("layer %q default key %q is reserved", name, k)
+		}
+		if _, exists := layer.Env[k]; exists {
+			return fmt.Errorf("layer %q key %q must not appear in both env and default", name, k)
+		}
+	}
+	return nil
+}
+
+type namedMount struct {
+	label string
+	path  string
+}
+
+// CheckLayers validates a set of layer names and defaults against the catalogue,
+// checking existence, duplicates, mount overlaps, env ownership, and default bindings.
+func CheckLayers(cat *Catalogue, names []string, defaults map[string]string, fixedMounts, takenMounts []string) error {
+	if cat == nil {
+		return errors.New("catalogue must not be nil")
+	}
+	reserved := cat.reservedEnvSet()
+
+	mounts := make([]namedMount, 0, len(fixedMounts)+len(takenMounts)+len(names))
+	for _, fm := range fixedMounts {
+		mounts = append(mounts, namedMount{label: "fixed mount", path: fm})
+	}
+	for _, tm := range takenMounts {
+		mounts = append(mounts, namedMount{label: "taken mount", path: tm})
+	}
+
+	seen := make(map[string]struct{}, len(names))
+	envOwner := make(map[string]string)
+	included := make(map[string]LayerSpec, len(names))
+
+	for _, name := range names {
+		layer, ok := cat.Layers[name]
+		if !ok {
+			return fmt.Errorf("unknown layer %q", name)
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("duplicate layer %q", name)
+		}
+		seen[name] = struct{}{}
+
+		for _, m := range mounts {
+			if pathsOverlap(layer.MountPath, m.path) {
+				return fmt.Errorf("layer %q mountPath %q overlaps %s %q", name, layer.MountPath, m.label, m.path)
+			}
+		}
+		mounts = append(mounts, namedMount{label: "layer " + name, path: layer.MountPath})
+
+		for _, k := range sortedKeys(layer.Env) {
+			if prev, exists := envOwner[k]; exists {
+				return fmt.Errorf("env key %q is owned by both layer %q and layer %q", k, prev, name)
+			}
+			envOwner[k] = name
+		}
+		included[name] = layer
+	}
+
+	for _, k := range sortedKeys(defaults) {
+		if !envNameRe.MatchString(k) {
+			return fmt.Errorf("default env key %q is not a valid environment variable name", k)
+		}
+		if _, isReserved := reserved[k]; isReserved {
+			return fmt.Errorf("default env key %q is reserved", k)
+		}
+		if owner, exists := envOwner[k]; exists {
+			return fmt.Errorf("default env key %q clashes with env owned by layer %q", k, owner)
+		}
+		targetLayer := defaults[k]
+		layer, ok := included[targetLayer]
+		if !ok {
+			return fmt.Errorf("default env key %q references layer %q which is not included", k, targetLayer)
+		}
+		if _, offers := layer.Default[k]; !offers {
+			return fmt.Errorf("default env key %q is not offered by layer %q", k, targetLayer)
+		}
+	}
+	return nil
+}
+
+// ValidateToolset validates a toolset name and its specification against the catalogue.
+func ValidateToolset(cat *Catalogue, name string, ts ToolsetSpec) error {
+	if cat == nil {
+		return errors.New("catalogue must not be nil")
+	}
+	if name == "" || len(name) > ToolsetNameMax || !toolsetNameRe.MatchString(name) {
+		return fmt.Errorf("toolset name %q must match %s and be at most %d characters", name, toolsetNameRe.String(), ToolsetNameMax)
+	}
+	switch ts.GPU {
+	case "", "none", "optional", "required":
+	default:
+		return fmt.Errorf("toolset %q gpu %q must be one of \"\", \"none\", \"optional\", \"required\"", name, ts.GPU)
+	}
+
+	volPrefix := cat.volumePrefix()
+	seenVol := make(map[string]struct{}, len(ts.ImageVolumes))
+	takenMounts := make([]string, 0, len(ts.ImageVolumes)+1)
+
+	for i, iv := range ts.ImageVolumes {
+		if !isValidDNSLabel(iv.Name, VolumeNameMax) {
+			return fmt.Errorf("toolset %q imageVolumes[%d] name %q must be a lowercase DNS label", name, i, iv.Name)
+		}
+		if len(volPrefix+iv.Name) > VolumeNameMax {
+			return fmt.Errorf("toolset %q imageVolumes[%d] full volume name %q exceeds %d characters", name, i, volPrefix+iv.Name, VolumeNameMax)
+		}
+		if _, dup := seenVol[iv.Name]; dup {
+			return fmt.Errorf("toolset %q duplicate imageVolume name %q", name, iv.Name)
+		}
+		seenVol[iv.Name] = struct{}{}
+
+		if iv.Reference == "" || strings.ContainsAny(iv.Reference, " \t\r\n") {
+			return fmt.Errorf("toolset %q imageVolumes[%d] reference %q must be non-empty without whitespace", name, i, iv.Reference)
+		}
+		if err := validateAbsMountPath(iv.MountPath); err != nil {
+			return fmt.Errorf("toolset %q imageVolumes[%d] mountPath: %w", name, i, err)
+		}
+		for _, fm := range cat.FixedMounts {
+			if pathsOverlap(iv.MountPath, fm) {
+				return fmt.Errorf("toolset %q imageVolume %q mountPath %q overlaps fixed mount %q", name, iv.Name, iv.MountPath, fm)
+			}
+		}
+		for _, prev := range takenMounts {
+			if pathsOverlap(iv.MountPath, prev) {
+				return fmt.Errorf("toolset %q imageVolume %q mountPath %q overlaps %q", name, iv.Name, iv.MountPath, prev)
+			}
+		}
+		takenMounts = append(takenMounts, iv.MountPath)
+	}
+
+	for i, p := range ts.ImagePaths {
+		if err := validateAbsMountPath(p); err != nil {
+			return fmt.Errorf("toolset %q imagePaths[%d]: %w", name, i, err)
+		}
+	}
+
+	if ts.CachePath != "" {
+		if err := validateAbsMountPath(ts.CachePath); err != nil {
+			return fmt.Errorf("toolset %q cachePath: %w", name, err)
+		}
+		for _, fm := range cat.FixedMounts {
+			if pathsOverlap(ts.CachePath, fm) {
+				return fmt.Errorf("toolset %q cachePath %q overlaps fixed mount %q", name, ts.CachePath, fm)
+			}
+		}
+		for _, prev := range takenMounts {
+			if pathsOverlap(ts.CachePath, prev) {
+				return fmt.Errorf("toolset %q cachePath %q overlaps %q", name, ts.CachePath, prev)
+			}
+		}
+		takenMounts = append(takenMounts, ts.CachePath)
+	}
+
+	if err := validateBasePath(ts.BasePath); err != nil {
+		return fmt.Errorf("toolset %q: %w", name, err)
+	}
+
+	if err := CheckLayers(cat, ts.Layers, ts.Defaults, cat.FixedMounts, takenMounts); err != nil {
+		return fmt.Errorf("toolset %q: %w", name, err)
+	}
+
+	reserved := cat.reservedEnvSet()
+	for _, k := range sortedKeys(ts.Env) {
+		if !envNameRe.MatchString(k) {
+			return fmt.Errorf("toolset %q env key %q is not a valid environment variable name", name, k)
+		}
+		if _, isReserved := reserved[k]; isReserved {
+			return fmt.Errorf("toolset %q env key %q is reserved", name, k)
+		}
+	}
+	return nil
+}
+
+// ValidateCatalogue validates all catalogue metadata, layers, and toolsets.
+func ValidateCatalogue(cat *Catalogue) error {
+	if cat == nil {
+		return errors.New("catalogue must not be nil")
+	}
+	for i, fm := range cat.FixedMounts {
+		if err := validateAbsMountPath(fm); err != nil {
+			return fmt.Errorf("fixedMounts[%d]: %w", i, err)
+		}
+	}
+	for i, rp := range cat.RuntimeImagePaths {
+		if err := validateAbsMountPath(rp); err != nil {
+			return fmt.Errorf("runtimeImagePaths[%d]: %w", i, err)
+		}
+	}
+	if err := validateBasePath(cat.DefaultBasePath); err != nil {
+		return fmt.Errorf("defaultBasePath: %w", err)
+	}
+	if cat.LocalBinMarker != "" {
+		if err := validateAbsMountPath(cat.LocalBinMarker); err != nil {
+			return fmt.Errorf("localBinMarker: %w", err)
+		}
+	}
+	reserved := cat.reservedEnvSet()
+	for i, k := range cat.ReservedEnv {
+		if !envNameRe.MatchString(k) {
+			return fmt.Errorf("reservedEnv[%d] %q is not a valid environment variable name", i, k)
+		}
+	}
+	for _, name := range sortedKeys(cat.Layers) {
+		if err := ValidateLayer(name, cat.Layers[name], reserved); err != nil {
+			return err
+		}
+	}
+	for _, name := range sortedKeys(cat.Toolsets) {
+		if err := ValidateToolset(cat, name, cat.Toolsets[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func takenMountsForToolset(ts ToolsetSpec) []string {
+	taken := make([]string, 0, len(ts.ImageVolumes)+1)
+	for _, iv := range ts.ImageVolumes {
+		taken = append(taken, iv.MountPath)
+	}
+	if ts.CachePath != "" {
+		taken = append(taken, ts.CachePath)
+	}
+	return taken
+}
+
+// ResolveSessionLayers deduplicates and validates session-requested layers against
+// the toolset and catalogue. It returns the deduplicated requested list (asked)
+// and the subset not already present in ts.Layers (extra).
+func ResolveSessionLayers(cat *Catalogue, tsName string, ts ToolsetSpec, requested []string) (asked []string, extra []string, err error) {
+	if cat == nil {
+		return nil, nil, errors.New("catalogue must not be nil")
+	}
+
+	seen := make(map[string]struct{}, len(requested))
+	for _, name := range requested {
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		if !isValidDNSLabel(name, LayerNameMax) {
+			return nil, nil, fmt.Errorf("requested layer name %q must be a lowercase DNS label of at most %d characters", name, LayerNameMax)
+		}
+		seen[name] = struct{}{}
+		asked = append(asked, name)
+	}
+
+	if tsName != "" && len(ts.Layers) == 0 && ts.BasePath == "" {
+		return nil, nil, fmt.Errorf("toolset %q must define layers or basePath when resolving session layers", tsName)
+	}
+
+	baseSet := make(map[string]struct{}, len(ts.Layers))
+	for _, name := range ts.Layers {
+		baseSet[name] = struct{}{}
+	}
+	for _, name := range asked {
+		if _, exists := baseSet[name]; !exists {
+			extra = append(extra, name)
+		}
+	}
+
+	all := append(slices.Clone(ts.Layers), extra...)
+	taken := takenMountsForToolset(ts)
+	if err := CheckLayers(cat, all, ts.Defaults, cat.FixedMounts, taken); err != nil {
+		return nil, nil, err
+	}
+
+	basePath := ts.BasePath
+	if basePath == "" {
+		basePath = cat.DefaultBasePath
+	}
+	var basePathDirs []string
+	if basePath != "" {
+		for _, entry := range strings.Split(basePath, ":") {
+			if entry != "" {
+				basePathDirs = append(basePathDirs, entry)
+			}
+		}
+	}
+
+	for _, name := range extra {
+		mp := cat.Layers[name].MountPath
+		for _, rp := range cat.RuntimeImagePaths {
+			if pathsOverlap(mp, rp) {
+				return nil, nil, fmt.Errorf("session layer %q mountPath %q overlaps runtime image path %q", name, mp, rp)
+			}
+		}
+		for _, ip := range ts.ImagePaths {
+			if pathsOverlap(mp, ip) {
+				return nil, nil, fmt.Errorf("session layer %q mountPath %q overlaps toolset image path %q", name, mp, ip)
+			}
+		}
+		for _, dir := range basePathDirs {
+			if pathsOverlap(mp, dir) {
+				return nil, nil, fmt.Errorf("session layer %q mountPath %q overlaps base PATH entry %q", name, mp, dir)
+			}
+		}
+	}
+
+	return asked, extra, nil
+}

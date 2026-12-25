@@ -1,0 +1,210 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-toolset/schemas/catalogue-v1.schema.json",
+  "title": "Agent Toolset Mount Catalogue v1",
+  "description": "Declarative catalogue describing read-only OCI image-volume layers, toolsets, fixed mounts, and PATH composition rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "layers": {
+      "type": "object",
+      "description": "Named digest-pinned read-only OCI layers.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 55,
+        "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/layerSpec"
+      }
+    },
+    "toolsets": {
+      "type": "object",
+      "description": "Named toolsets composed from layers, defaults, and optional image volumes.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/toolsetSpec"
+      }
+    },
+    "fixedMounts": {
+      "type": "array",
+      "description": "Absolute normalised paths reserved by the host/container runtime.",
+      "items": {
+        "$ref": "#/$defs/absMountPath"
+      }
+    },
+    "runtimeImagePaths": {
+      "type": "array",
+      "description": "Absolute normalised paths owned by the base runtime image that session layers must not overlap.",
+      "items": {
+        "$ref": "#/$defs/absMountPath"
+      }
+    },
+    "defaultBasePath": {
+      "type": "string",
+      "description": "Fallback colon-separated absolute PATH used when a toolset omits basePath."
+    },
+    "localBinMarker": {
+      "type": "string",
+      "description": "PATH entry after which session extra layer paths are inserted (defaults to /usr/local/bin).",
+      "$ref": "#/$defs/absMountPath"
+    },
+    "reservedEnv": {
+      "type": "array",
+      "description": "Environment variable names that layers, defaults, and toolsets must not set.",
+      "items": {
+        "$ref": "#/$defs/envName"
+      }
+    },
+    "layerPrefix": {
+      "type": "string",
+      "description": "Prefix applied to layer names when forming Kubernetes volume names (defaults to layer-)."
+    },
+    "volumePrefix": {
+      "type": "string",
+      "description": "Prefix applied to imageVolume names when checking Kubernetes DNS label length (defaults to toolset-)."
+    }
+  },
+  "$defs": {
+    "envName": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "absMountPath": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^/[^:\\x00]+$"
+    },
+    "relPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/:\\x00][^:\\x00]*$"
+    },
+    "digestPinnedRef": {
+      "type": "string",
+      "pattern": "^\\S+@sha256:[0-9a-f]{64}$"
+    },
+    "layerSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "mountPath"],
+      "properties": {
+        "reference": {
+          "$ref": "#/$defs/digestPinnedRef"
+        },
+        "mountPath": {
+          "$ref": "#/$defs/absMountPath"
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relPath"
+          }
+        },
+        "env": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/envName"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "default": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/envName"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "imageVolumeSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "reference", "mountPath"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+        },
+        "reference": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^\\S+$"
+        },
+        "mountPath": {
+          "$ref": "#/$defs/absMountPath"
+        },
+        "optional": {
+          "type": "boolean"
+        }
+      }
+    },
+    "toolsetSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 55,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+          }
+        },
+        "defaults": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/envName"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "basePath": {
+          "type": "string"
+        },
+        "imageVolumes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/imageVolumeSpec"
+          }
+        },
+        "imagePaths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/absMountPath"
+          }
+        },
+        "cachePath": {
+          "$ref": "#/$defs/absMountPath"
+        },
+        "env": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/envName"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "gpu": {
+          "type": "string",
+          "enum": ["", "none", "optional", "required"]
+        }
+      }
+    }
+  }
+}
