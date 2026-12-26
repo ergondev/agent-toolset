@@ -21,6 +21,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -45,6 +46,29 @@ import (
 )
 
 const ownerID = 1000
+
+const buildSummarySchemaVersion = 1
+
+// buildSummary is the deterministic machine-readable JSON output emitted by
+// `layer` and `append` when -json is set.
+type buildSummary struct {
+	SchemaVersion int    `json:"schema_version"`
+	Command       string `json:"command"`
+	TargetRef     string `json:"target_ref"`
+	Digest        string `json:"digest"`
+	PinnedRef     string `json:"pinned_ref"`
+	Platform      string `json:"platform"`
+	LayerCount    int    `json:"layer_count"`
+	TotalBytes    int64  `json:"total_bytes"`
+}
+
+func writeBuildSummary(w io.Writer, s buildSummary) error {
+	s.SchemaVersion = buildSummarySchemaVersion
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(s)
+}
 
 type layerSpec struct {
 	name     string

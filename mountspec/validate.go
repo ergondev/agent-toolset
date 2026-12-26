@@ -498,6 +498,17 @@ func validateVolumePrefix(field, prefix string) error {
 	return nil
 }
 
+// Validate validates all catalogue metadata, layers, and toolsets.
+func (c *Catalogue) Validate() error {
+	return ValidateCatalogue(c)
+}
+
+// ValidateDigestPinnedRef verifies that ref is a valid OCI image reference
+// ending with an immutable @sha256:<64 lowercase hex> digest.
+func ValidateDigestPinnedRef(ref string) error {
+	return validateDigestPinnedRef(ref)
+}
+
 // ValidateCatalogue validates all catalogue metadata, layers, and toolsets.
 func ValidateCatalogue(cat *Catalogue) error {
 	if cat == nil {

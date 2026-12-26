@@ -467,14 +467,24 @@ func checkResult(base, result v1.Image, s *appendSpec) error {
 }
 
 func runAppend(args []string) error {
+	return runAppendWithIO(args, os.Stdout, os.Stderr)
+}
+
+func runAppendWithIO(args []string, stdout, stderr io.Writer) error {
 	fl := flag.NewFlagSet("append", flag.ContinueOnError)
+	fl.SetOutput(stderr)
 	specPath := fl.String("spec", "", "path of the append spec (YAML)")
 	listPath := fl.String("list", "", "the committed list of the layer (default: <spec without .yaml>.files.tsv.xz)")
 	registry := fl.String("registry", "", "registry host to use instead of the one in the spec (the in-cluster endpoint)")
 	insecure := fl.Bool("insecure", false, "plain HTTP for the registry")
 	dry := fl.Bool("dry-run", false, "check everything, print the digest, push nothing")
+	jsonOut := fl.Bool("json", false, "write a deterministic JSON build summary to stdout and progress logs to stderr")
 	if err := fl.Parse(args); err != nil {
 		return err
+	}
+	logOut := stdout
+	if *jsonOut {
+		logOut = stderr
 	}
 	if *specPath == "" {
 		return errors.New("append needs -spec")
@@ -541,27 +551,61 @@ func runAppend(args []string) error {
 	if err := checkResult(base, result, s); err != nil {
 		return err
 	}
+	manifest, err := parsedManifest(result)
+	if err != nil {
+		return err
+	}
+	var totalBytes int64
+	for _, l := range manifest.Layers {
+		totalBytes += l.Size
+	}
+	cfg, err := result.ConfigFile()
+	if err != nil {
+		return err
+	}
+	platform := cfg.OS + "/" + cfg.Architecture
 	digest, err := result.Digest()
 	if err != nil {
 		return err
+	}
+	pinnedRef := fmt.Sprintf("%s@%s", target.Context().Name(), digest)
+	emitJSON := func() error {
+		return writeBuildSummary(stdout, buildSummary{
+			Command:    "append",
+			TargetRef:  target.String(),
+			Digest:     digest.String(),
+			PinnedRef:  pinnedRef,
+			Platform:   platform,
+			LayerCount: len(manifest.Layers),
+			TotalBytes: totalBytes,
+		})
 	}
 	push, err := checkNotPublished(target, digest, ropts...)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("append %s\nbase %s\nartefact %s\nlayer %s (%d bytes, %d bytes of tar, %d files)\ndigest %s\n",
+	fmt.Fprintf(logOut, "append %s\nbase %s\nartefact %s\nlayer %s (%d bytes, %d bytes of tar, %d files)\ndigest %s\n",
 		target, baseRef, artRef, s.Layer.Digest, blobBytes, tarBytes, len(entries), digest)
 	if *dry {
-		fmt.Println("dry run: the layer is verified, nothing is pushed")
+		fmt.Fprintln(logOut, "dry run: the layer is verified, nothing is pushed")
+		if *jsonOut {
+			return emitJSON()
+		}
 		return nil
 	}
 	if !push {
-		fmt.Println("already published with this digest: nothing to push")
+		fmt.Fprintln(logOut, "already published with this digest: nothing to push")
+		if *jsonOut {
+			return emitJSON()
+		}
 		return nil
 	}
 	if err := remote.Write(target, result, ropts...); err != nil {
 		return fmt.Errorf("push %s: %w", target, err)
 	}
-	fmt.Printf("pushed %s@%s\n", target, digest)
+	fmt.Fprintf(logOut, "pushed %s@%s\n", target, digest)
+	if *jsonOut {
+		return emitJSON()
+	}
 	return nil
 }
