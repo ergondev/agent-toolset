@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repository": "ergondev/agent-toolset",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "independent_versioning": true,
   "contracts": {
     "layer-builder-v1": {
