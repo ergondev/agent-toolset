@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-toolset/schemas/compatibility-v1.schema.json",
+  "title": "Ergondev Peer Compatibility Manifest v1",
+  "description": "Declares repository version, exported contract versions, and compatible peer repository ranges for independent versioning across ergondev repositories.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repository",
+    "version",
+    "independent_versioning",
+    "contracts",
+    "peers"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Version of this compatibility manifest schema."
+    },
+    "repository": {
+      "$ref": "#/$defs/repoName",
+      "description": "GitHub repository identifier in owner/name form."
+    },
+    "version": {
+      "$ref": "#/$defs/semver",
+      "description": "Current semantic version of this repository."
+    },
+    "independent_versioning": {
+      "type": "boolean",
+      "description": "True when this repository releases on its own version cadence rather than in lockstep with peers."
+    },
+    "contracts": {
+      "type": "object",
+      "description": "Versioned contracts exported by this repository.",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/contractSpec"
+      }
+    },
+    "peers": {
+      "type": "object",
+      "description": "Compatible version ranges for peer repositories.",
+      "propertyNames": {
+        "$ref": "#/$defs/repoName"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/peerSpec"
+      }
+    }
+  },
+  "$defs": {
+    "repoName": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+/[a-z0-9._-]+$"
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "versionRange": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(\\*|((>=|<=|>|<|=|\\^|~)?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?)( ((>=|<=|>|<|=|\\^|~)?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?))*)$"
+    },
+    "contractSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "stability"],
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/semver",
+          "description": "Semantic version of this contract."
+        },
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*\\.\\.)[^\\x00]+$",
+          "description": "Optional repository-relative path to the contract JSON Schema."
+        },
+        "stability": {
+          "type": "string",
+          "enum": ["stable", "beta", "alpha", "experimental", "deprecated"],
+          "description": "Lifecycle stability level of this contract."
+        }
+      }
+    },
+    "peerSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version_range", "role", "required"],
+      "properties": {
+        "version_range": {
+          "$ref": "#/$defs/versionRange",
+          "description": "Space-separated semver comparator range supported for this peer."
+        },
+        "tested_version": {
+          "$ref": "#/$defs/semver",
+          "description": "Latest peer semantic version verified against this repository."
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relationship role of the peer repository (for example consumer, provider, or orchestrator)."
+        },
+        "required": {
+          "type": "boolean",
+          "description": "True when this repository requires the peer at runtime or build time."
+        }
+      }
+    }
+  }
+}

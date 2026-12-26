@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "repository": "ergondev/agent-toolset",
+  "version": "0.2.0",
+  "independent_versioning": true,
+  "contracts": {
+    "layer-builder-v1": {
+      "version": "1.0.0",
+      "stability": "stable"
+    },
+    "mountspec-v1": {
+      "version": "1.0.0",
+      "stability": "stable"
+    },
+    "catalogue-v1": {
+      "version": "1.0.0",
+      "schema": "schemas/catalogue-v1.schema.json",
+      "stability": "stable"
+    }
+  },
+  "peers": {
+    "ergondev/agent-foundry": {
+      "version_range": ">=0.1.0 <1.0.0",
+      "tested_version": "0.1.0",
+      "role": "consumer",
+      "required": false
+    },
+    "ergondev/ergon": {
+      "version_range": ">=0.1.0 <1.0.0",
+      "role": "orchestrator",
+      "required": false
+    }
+  }
+}
