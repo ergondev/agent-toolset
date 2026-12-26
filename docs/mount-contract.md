@@ -96,3 +96,40 @@ The `agentLayers` summary lists every mounted layer in order as `<name>@<tag>` w
   "reservedEnv": ["PATH", "HOME"]
 }
 ```
+
+## Automated CI/CD Baking Handoff
+
+Automated baking pipelines can capture a deterministic build summary from `layer` and `append` and atomically record the resulting digest-pinned reference in `catalogue.json`.
+
+### Machine-readable build output (`-json`)
+
+Pass `-json` to `layer` or `append`. Human-readable progress logs are sent to `stderr`, and `stdout` receives only a valid JSON object:
+
+```json
+{
+  "schema_version": 1,
+  "command": "layer",
+  "target_ref": "ghcr.io/example/layer-cli:1.0.0",
+  "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "pinned_ref": "ghcr.io/example/layer-cli@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "platform": "linux/amd64",
+  "layer_count": 1,
+  "total_bytes": 1048576
+}
+```
+
+### Atomic catalogue update (`toolset-mount upsert`)
+
+Use `toolset-mount upsert` to insert or update a toolset entry, validate the full catalogue, and write deterministic JSON (sorted keys with a single trailing newline) atomically via a temporary file rename:
+
+```sh
+pinned_ref=$(agent-toolset layer -spec layer.yaml -work "$WORK" -json | jq -r '.pinned_ref')
+
+toolset-mount upsert \
+  -catalogue catalogue.json \
+  -toolset my-toolset \
+  -reference "$pinned_ref" \
+  -mount-path /opt/my-toolset
+```
+
+You can also pass a full `ToolsetSpec` JSON document via `-entry entry.json`, and write to a separate destination with `-out <path>`. References supplied via `-reference` must be digest-pinned (`@sha256:<64 lowercase hex>`).

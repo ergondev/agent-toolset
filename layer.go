@@ -809,14 +809,14 @@ func removeFromTree(treeRoot *os.Root, rel string) error {
 
 // fetchSources downloads every source (checking each SHA-256) and unpacks them in order into tree. work is a scratch
 // folder for the downloads and stages. It is removed by the caller.
-func fetchSources(l *layerFile, work, tree string) error {
+func fetchSources(l *layerFile, work, tree string, logOut io.Writer) error {
 	treeRoot, err := os.OpenRoot(tree)
 	if err != nil {
 		return err
 	}
 	defer treeRoot.Close()
 	st := defaultUnpackState()
-	if err := fetchInto(l, work, treeRoot, st); err != nil {
+	if err := fetchInto(l, work, treeRoot, st, logOut); err != nil {
 		return err
 	}
 	return writeFiles(l, treeRoot, st)
@@ -845,14 +845,14 @@ func writeFiles(l *layerFile, treeRoot *os.Root, st *unpackState) error {
 	return nil
 }
 
-func fetchInto(l *layerFile, work string, treeRoot *os.Root, st *unpackState) error {
+func fetchInto(l *layerFile, work string, treeRoot *os.Root, st *unpackState, logOut io.Writer) error {
 	for i, src := range l.sourceList() {
 		archive := filepath.Join(work, fmt.Sprintf("source-%d", i))
-		fmt.Printf("download %s\n", src.URL)
+		fmt.Fprintf(logOut, "download %s\n", src.URL)
 		if err := download(httpClient, src.URL, archive, src.sum()); err != nil {
 			return err
 		}
-		fmt.Printf("checksum %s ok\n", src.sum())
+		fmt.Fprintf(logOut, "checksum %s ok\n", src.sum())
 		for _, rel := range src.Remove {
 			if err := removeFromTree(treeRoot, rel); err != nil {
 				return fmt.Errorf("source %s: remove %s: %w", src.URL, rel, err)
@@ -1062,7 +1062,12 @@ func checkNotPublished(ref name.Reference, digest v1.Hash, opts ...remote.Option
 // runLayer builds a layer image and publishes it, or with -dry-run writes the tar and prints the digest. It returns an
 // error (and never exits) so that its scratch folder is always removed.
 func runLayer(args []string) error {
+	return runLayerWithIO(args, os.Stdout, os.Stderr)
+}
+
+func runLayerWithIO(args []string, stdout, stderr io.Writer) error {
 	fl := flag.NewFlagSet("layer", flag.ContinueOnError)
+	fl.SetOutput(stderr)
 	spec := fl.String("spec", "", "path of layer.yaml")
 	work := fl.String("work", "", "scratch directory (default: $WORK; never /tmp)")
 	dry := fl.Bool("dry-run", false, "build the tar, print the digest, push nothing")
@@ -1071,8 +1076,13 @@ func runLayer(args []string) error {
 	registry := fl.String("registry", defaultServer, "registry host to push to")
 	insecure := fl.Bool("insecure", false, "use plain HTTP for the registry (the in-cluster endpoint)")
 	verify := fl.Bool("verify-remote", false, "with -dry-run: also fail when the tag exists in the registry with another digest")
+	jsonOut := fl.Bool("json", false, "write a deterministic JSON build summary to stdout and progress logs to stderr")
 	if err := fl.Parse(args); err != nil {
 		return err
+	}
+	logOut := stdout
+	if *jsonOut {
+		logOut = stderr
 	}
 	if *spec == "" {
 		return errors.New("layer needs -spec")
@@ -1111,7 +1121,7 @@ func runLayer(args []string) error {
 	if err := os.Mkdir(tree, 0o755); err != nil {
 		return err
 	}
-	if err := fetchSources(l, dir, tree); err != nil {
+	if err := fetchSources(l, dir, tree, logOut); err != nil {
 		return err
 	}
 	files, err := collect(tree)
@@ -1156,7 +1166,16 @@ func runLayer(args []string) error {
 		return fmt.Errorf("the image must have one layer: %v", err)
 	}
 	diffID, _ := layers[0].DiffID()
-	fmt.Printf("layer %s %s: %d entries, one tar layer, diff id %s\n", l.Name, l.Version, len(files), diffID)
+	layerSize, err := layers[0].Size()
+	if err != nil {
+		return fmt.Errorf("layer size: %w", err)
+	}
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	platform := cfg.OS + "/" + cfg.Architecture
+	fmt.Fprintf(logOut, "layer %s %s: %d entries, one tar layer, diff id %s\n", l.Name, l.Version, len(files), diffID)
 	ref := fmt.Sprintf("%s/%s:%s", *registry, l.repo(), l.tag())
 	var nameOpts []name.Option
 	if *insecure {
@@ -1165,6 +1184,18 @@ func runLayer(args []string) error {
 	r, err := name.ParseReference(ref, nameOpts...)
 	if err != nil {
 		return err
+	}
+	pinnedRef := fmt.Sprintf("%s@%s", r.Context().Name(), digest)
+	emitJSON := func() error {
+		return writeBuildSummary(stdout, buildSummary{
+			Command:    "layer",
+			TargetRef:  ref,
+			Digest:     digest.String(),
+			PinnedRef:  pinnedRef,
+			Platform:   platform,
+			LayerCount: len(layers),
+			TotalBytes: layerSize,
+		})
 	}
 	auth := authn.Anonymous
 	if u := os.Getenv("REGISTRY_USER"); u != "" {
@@ -1177,14 +1208,17 @@ func runLayer(args []string) error {
 			}
 		}
 		if *check {
-			if err := runCheckCommand(l, tree); err != nil {
+			if err := runCheckCommand(l, tree, logOut, stderr); err != nil {
 				return err
 			}
 		}
 		if tarFile != "" {
-			fmt.Printf("tar %s\n", tarFile)
+			fmt.Fprintf(logOut, "tar %s\n", tarFile)
 		}
-		fmt.Printf("ref %s\ndigest %s\n", ref, digest)
+		fmt.Fprintf(logOut, "ref %s\ndigest %s\n", ref, digest)
+		if *jsonOut {
+			return emitJSON()
+		}
 		return nil
 	}
 	push, err := checkNotPublished(r, digest, remote.WithAuth(auth))
@@ -1192,13 +1226,19 @@ func runLayer(args []string) error {
 		return err
 	}
 	if !push {
-		fmt.Printf("%s is already published with this digest: nothing to push\ndigest %s\n", ref, digest)
+		fmt.Fprintf(logOut, "%s is already published with this digest: nothing to push\ndigest %s\n", ref, digest)
+		if *jsonOut {
+			return emitJSON()
+		}
 		return nil
 	}
 	if err := remote.Write(r, img, remote.WithAuth(auth), remote.WithJobs(2)); err != nil {
 		return fmt.Errorf("push failed: %w", err)
 	}
-	fmt.Printf("pushed %s@%s\ndigest %s\n", ref, digest, digest)
+	fmt.Fprintf(logOut, "pushed %s@%s\ndigest %s\n", ref, digest, digest)
+	if *jsonOut {
+		return emitJSON()
+	}
 	return nil
 }
 
@@ -1288,20 +1328,20 @@ func runLayerCheck(args []string) error {
 	if err != nil {
 		return fmt.Errorf("unpack: %w", err)
 	}
-	return runCheckCommand(l, dir)
+	return runCheckCommand(l, dir, os.Stdout, os.Stderr)
 }
 
 // runCheckCommand runs the check command of layer.yaml with dir standing in for mountPath, on this machine.
-func runCheckCommand(l *layerFile, dir string) error {
+func runCheckCommand(l *layerFile, dir string, stdout, stderr io.Writer) error {
 	cmdline := expand(l.Check, dir)
-	fmt.Printf("check: %s\n", cmdline)
+	fmt.Fprintf(stdout, "check: %s\n", cmdline)
 	cmd := exec.Command("sh", "-c", cmdline)
 	cmd.Env = checkEnv(l, dir, os.Environ())
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("check failed for layer %s: %w", l.Name, err)
 	}
-	fmt.Printf("check ok for layer %s\n", l.Name)
+	fmt.Fprintf(stdout, "check ok for layer %s\n", l.Name)
 	return nil
 }
 

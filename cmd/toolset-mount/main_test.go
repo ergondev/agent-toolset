@@ -139,3 +139,130 @@ func TestStrictJSONDecoding(t *testing.T) {
 		t.Fatalf("expected trailing data error, got %v", err)
 	}
 }
+
+func TestUpsertCommand(t *testing.T) {
+	catFile := writeTempCatalogue(t, sampleCatalogue())
+	pinnedRef := "ghcr.io/example/baked-data@sha256:" + strings.Repeat("b", 64)
+
+	// Upsert a new toolset with a digest-pinned imageVolume reference.
+	var out, errBuf bytes.Buffer
+	if err := run([]string{
+		"upsert",
+		"-catalogue", catFile,
+		"-toolset", "baked",
+		"-reference", pinnedRef,
+		"-mount-path", "/opt/baked",
+		"-layer", "cli",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("upsert failed: %v", err)
+	}
+
+	var res map[string]any
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("parse upsert output: %v", err)
+	}
+	if res["updated"] != true || res["toolset"] != "baked" {
+		t.Fatalf("unexpected upsert result: %+v", res)
+	}
+
+	// Verify output file ends with newline and is deterministic on re-run.
+	firstBytes, err := os.ReadFile(catFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(firstBytes) == 0 || firstBytes[len(firstBytes)-1] != '\n' {
+		t.Fatal("updated catalogue missing trailing newline")
+	}
+
+	// Re-run with a new digest-pinned reference updates existing imageVolume in place.
+	pinnedRef2 := "ghcr.io/example/baked-data@sha256:" + strings.Repeat("c", 64)
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"upsert",
+		"-catalogue", catFile,
+		"-toolset", "baked",
+		"-reference", pinnedRef2,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("second upsert failed: %v", err)
+	}
+
+	secondBytes, err := os.ReadFile(catFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cat mountspec.Catalogue
+	if err := json.Unmarshal(secondBytes, &cat); err != nil {
+		t.Fatalf("parse updated catalogue: %v", err)
+	}
+	if err := cat.Validate(); err != nil {
+		t.Fatalf("updated catalogue invalid: %v", err)
+	}
+	gotIV := cat.Toolsets["baked"].ImageVolumes
+	if len(gotIV) != 1 || gotIV[0].Reference != pinnedRef2 || gotIV[0].MountPath != "/opt/baked" {
+		t.Fatalf("unexpected imageVolumes after update: %+v", gotIV)
+	}
+
+	// Reject unpinned reference.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"upsert",
+		"-catalogue", catFile,
+		"-toolset", "baked",
+		"-reference", "ghcr.io/example/baked-data:latest",
+	}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "@sha256:") {
+		t.Fatalf("expected digest-pinning error, got %v", err)
+	}
+
+	// Reject invalid digest / malformed ref and leave catalogue untouched.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"upsert",
+		"-catalogue", catFile,
+		"-toolset", "baked",
+		"-reference", "ghcr.io/example/baked-data@sha256:NOTHEX",
+	}, &out, &errBuf); err == nil {
+		t.Fatal("expected error for invalid digest")
+	}
+	afterReject, err := os.ReadFile(catFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterReject, secondBytes) {
+		t.Fatal("catalogue was modified despite failed upsert")
+	}
+
+	// Upsert via -entry JSON file to a separate -out path.
+	entryFile := filepath.Join(t.TempDir(), "entry.json")
+	if err := os.WriteFile(entryFile, []byte(`{"layers":["cli","extra"],"gpu":"none"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outFile := filepath.Join(t.TempDir(), "out.json")
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"upsert",
+		"-catalogue", catFile,
+		"-out", outFile,
+		"-toolset", "custom",
+		"-entry", entryFile,
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("upsert -entry failed: %v", err)
+	}
+	outBytes, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outCat mountspec.Catalogue
+	if err := json.Unmarshal(outBytes, &outCat); err != nil {
+		t.Fatal(err)
+	}
+	if err := outCat.Validate(); err != nil {
+		t.Fatalf("out catalogue invalid: %v", err)
+	}
+	if len(outCat.Toolsets["custom"].Layers) != 2 {
+		t.Fatalf("unexpected custom toolset: %+v", outCat.Toolsets["custom"])
+	}
+}

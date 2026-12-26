@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ergondev/agent-toolset/mountspec"
@@ -24,15 +25,17 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: toolset-mount <validate|compose> [flags]")
+		return errors.New("usage: toolset-mount <validate|compose|upsert> [flags]")
 	}
 	switch args[0] {
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
 	case "compose":
 		return runCompose(args[1:], stdout, stderr)
+	case "upsert":
+		return runUpsert(args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected validate or compose)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected validate, compose, or upsert)", args[0])
 	}
 }
 
@@ -155,4 +158,167 @@ func runCompose(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	return writeJSON(stdout, res)
+}
+
+func decodeToolsetEntry(path string) (mountspec.ToolsetSpec, error) {
+	var ts mountspec.ToolsetSpec
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ts, fmt.Errorf("read toolset entry: %w", err)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ts, errors.New("parse toolset entry JSON: top-level value must be a JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ts); err != nil {
+		return ts, fmt.Errorf("parse toolset entry JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return ts, errors.New("parse toolset entry JSON: unexpected trailing data after top-level object")
+	}
+	return ts, nil
+}
+
+func writeFileAtomic(target string, data []byte) error {
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(target); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".catalogue-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp catalogue file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write temp catalogue file: %w", err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("chmod temp catalogue file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("sync temp catalogue file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("close temp catalogue file: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		cleanup()
+		return fmt.Errorf("rename temp catalogue file: %w", err)
+	}
+	return nil
+}
+
+func runUpsert(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("upsert", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	catPath := fs.String("catalogue", "", "path to catalogue JSON file")
+	outPath := fs.String("out", "", "optional output path (defaults to updating -catalogue atomically in place)")
+	tsName := fs.String("toolset", "", "toolset name to insert or update")
+	entryPath := fs.String("entry", "", "path to JSON file containing a ToolsetSpec object")
+	ref := fs.String("reference", "", "digest-pinned OCI image reference (repo@sha256:...) to upsert as an imageVolume")
+	volName := fs.String("volume-name", "", "imageVolume name when using -reference (defaults to toolset name when omitted)")
+	mountPath := fs.String("mount-path", "", "absolute mount path for the imageVolume when adding with -reference")
+	optional := fs.Bool("optional", false, "mark the imageVolume optional when using -reference")
+	layersCSV := fs.String("layer", "", "optional comma-separated layer names to set on the toolset (when -entry is omitted)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *tsName == "" {
+		return errors.New("-toolset is required")
+	}
+	if *entryPath == "" && *ref == "" && strings.TrimSpace(*layersCSV) == "" {
+		return errors.New("upsert requires at least one of -entry, -reference, or -layer")
+	}
+
+	cat, err := loadCatalogue(*catPath)
+	if err != nil {
+		return err
+	}
+
+	var entry mountspec.ToolsetSpec
+	if *entryPath != "" {
+		if entry, err = decodeToolsetEntry(*entryPath); err != nil {
+			return err
+		}
+	} else if existing, ok := cat.Toolsets[*tsName]; ok {
+		entry = existing
+	}
+
+	if *entryPath == "" && strings.TrimSpace(*layersCSV) != "" {
+		entry.Layers = splitCSV(*layersCSV)
+	}
+
+	if *ref != "" {
+		if err := mountspec.ValidateDigestPinnedRef(*ref); err != nil {
+			return fmt.Errorf("invalid -reference: %w", err)
+		}
+		name := *volName
+		if name == "" {
+			name = *tsName
+		}
+		updated := false
+		for i := range entry.ImageVolumes {
+			if entry.ImageVolumes[i].Name == name {
+				entry.ImageVolumes[i].Reference = *ref
+				if *mountPath != "" {
+					entry.ImageVolumes[i].MountPath = *mountPath
+				}
+				if *optional {
+					entry.ImageVolumes[i].Optional = true
+				}
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			if *mountPath == "" {
+				return errors.New("-mount-path is required when adding a new imageVolume with -reference")
+			}
+			entry.ImageVolumes = append(entry.ImageVolumes, mountspec.ImageVolumeSpec{
+				Name:      name,
+				Reference: *ref,
+				MountPath: *mountPath,
+				Optional:  *optional,
+			})
+		}
+	}
+
+	if err := mountspec.UpsertToolset(cat, *tsName, entry); err != nil {
+		return err
+	}
+	data, err := mountspec.MarshalCatalogue(cat)
+	if err != nil {
+		return err
+	}
+	target := *outPath
+	if target == "" {
+		target = *catPath
+	}
+	if err := writeFileAtomic(target, data); err != nil {
+		return err
+	}
+	return writeJSON(stdout, map[string]any{
+		"updated":   true,
+		"toolset":   *tsName,
+		"catalogue": target,
+		"layers":    len(cat.Layers),
+		"toolsets":  len(cat.Toolsets),
+	})
 }
