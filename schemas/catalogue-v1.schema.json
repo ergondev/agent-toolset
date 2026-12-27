@@ -57,9 +57,9 @@
     },
     "reservedEnv": {
       "type": "array",
-      "description": "Environment variable names that layers, defaults, and toolsets must not set.",
+      "description": "Environment variable names or trailing-wildcard prefix patterns (for example FILEDECK_*) that layers, defaults, and toolsets must not set.",
       "items": {
-        "$ref": "#/$defs/envName"
+        "$ref": "#/$defs/reservedEnvPattern"
       }
     },
     "layerPrefix": {
@@ -75,6 +75,10 @@
     "envName": {
       "type": "string",
       "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "reservedEnvPattern": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*\\*?$"
     },
     "absMountPath": {
       "type": "string",

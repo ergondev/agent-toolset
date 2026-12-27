@@ -1,7 +1,7 @@
 {
   "schemaVersion": "agent-foundry.compatibility.v1",
   "repository": "ergondev/agent-toolset",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "nextVersion": "0.4.0",
   "contracts": {
     "catalogue-v1": {
