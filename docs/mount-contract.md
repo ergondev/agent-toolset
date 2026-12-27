@@ -150,6 +150,6 @@ To guarantee zero overlap between read-only OCI toolset layers and unified stora
 - **Canonical `reservedEnv`** (`mountspec.ErgonStorageReservedEnv`):
   - `AGENT_SCRATCH_DIR`, `AGENT_SCRATCH_EPHEMERAL`
   - `ERGON_SCRATCH_DIR`, `ERGON_SCRATCH_EPHEMERAL`, `ERGON_SCRATCH_QUOTA_BYTES`, `ERGON_SCRATCH_RECLAIM_THRESHOLD_PCT`, `ERGON_SCRATCH_SOFT_QUOTA_PCT`, `ERGON_SCRATCH_TTL_SECONDS`
-  - `AGENT_DEPOT_URL`, `AGENT_DEPOT_CACHE_URL`, `AGENT_DEPOT_BUILD_CACHE_URL`, `AGENT_DEPOT_ARTEFACTS_DIR`, `AGENT_DEPOT_ARTEFACTS_URL`
+  - `AGENT_DEPOT_URL`, `AGENT_DEPOT_CACHE_URL`, `AGENT_DEPOT_BUILD_CACHE_URL`, `AGENT_DEPOT_ARTEFACTS_DIR`, `AGENT_DEPOT_ARTEFACTS_URL`, `AGENT_DEPOT_FILEDECK_URL`
   - `FILEDECK_*`, `AGENT_DEPOT_EXTERNAL_*`
 - **`ToolsetSpec.CachePath`**: remains a single toolset-scoped writable cache path (for example `/var/cache/media-gpu`) that does not overlap `/cache`, `/var/cache/ergon`, or other fixed mounts.

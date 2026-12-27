@@ -182,7 +182,15 @@ func TestErgonStorageDefaultsRejectReservedEnv(t *testing.T) {
 
 func TestReservedEnvPrefixPatterns(t *testing.T) {
 	t.Run("rejects matching layer default and toolset env", func(t *testing.T) {
-		for _, key := range []string{"FILEDECK_URL", "FILEDECK_MOUNT_ROOT", "AGENT_DEPOT_EXTERNAL_MOUNTS", "AGENT_DEPOT_EXTERNAL_ROOT"} {
+		for _, key := range []string{
+			"FILEDECK_URL",
+			"FILEDECK_TOKEN",
+			"FILEDECK_TOKEN_FILE",
+			"FILEDECK_MOUNT_ROOT",
+			"AGENT_DEPOT_EXTERNAL_MOUNTS",
+			"AGENT_DEPOT_EXTERNAL_ROOT",
+			"AGENT_DEPOT_FILEDECK_URL",
+		} {
 			cat := &Catalogue{
 				Layers: map[string]LayerSpec{
 					"tools": {
