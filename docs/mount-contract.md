@@ -20,7 +20,7 @@ The `mountspec` package and `toolset-mount` CLI define a consumer-agnostic decla
   - Overlap checks treat identical paths and ancestor/descendant pairs (such as `/opt/foo` and `/opt/foo/bar`) as overlapping. Sibling prefixes (such as `/opt/foo` and `/opt/foobar`) do not overlap.
 - **Environment variables**:
   - Keys must match `^[A-Za-z_][A-Za-z0-9_]*$`.
-  - Reserved keys listed in `reservedEnv` cannot be set by layers, defaults, or toolsets.
+  - Reserved keys and trailing-wildcard prefix patterns (such as `FILEDECK_*`) listed in `reservedEnv` cannot be set by layers, defaults, or toolsets.
   - A layer cannot define the same key in both `env` and `default`.
   - Two layers attached together cannot own the same `env` key.
   - A toolset `defaults` entry must name a layer present in the resolved layer list that offers that key in `default`, and must not clash with any layer `env` key.
@@ -145,9 +145,11 @@ To guarantee zero overlap between read-only OCI toolset layers and unified stora
   - `/scratch` — writable ephemeral scratch mount (volatile)
   - `/cache` and `/var/cache/ergon` — node-shared / cluster-shared build and package caches
   - `/artefacts` and `/var/lib/ergon/artefacts` — durable bucket-backed artefacts
+  - `/external` — external drives and partitions (`/external/{mount_id}`, `external-mounts-v1` / FileDeck)
   - `/run/ergon/cache` — host build-cache relay sockets (also protected by built-in `/run`)
 - **Canonical `reservedEnv`** (`mountspec.ErgonStorageReservedEnv`):
   - `AGENT_SCRATCH_DIR`, `AGENT_SCRATCH_EPHEMERAL`
   - `ERGON_SCRATCH_DIR`, `ERGON_SCRATCH_EPHEMERAL`, `ERGON_SCRATCH_QUOTA_BYTES`, `ERGON_SCRATCH_RECLAIM_THRESHOLD_PCT`, `ERGON_SCRATCH_SOFT_QUOTA_PCT`, `ERGON_SCRATCH_TTL_SECONDS`
   - `AGENT_DEPOT_URL`, `AGENT_DEPOT_CACHE_URL`, `AGENT_DEPOT_BUILD_CACHE_URL`, `AGENT_DEPOT_ARTEFACTS_DIR`, `AGENT_DEPOT_ARTEFACTS_URL`
+  - `FILEDECK_*`, `AGENT_DEPOT_EXTERNAL_*`
 - **`ToolsetSpec.CachePath`**: remains a single toolset-scoped writable cache path (for example `/var/cache/media-gpu`) that does not overlap `/cache`, `/var/cache/ergon`, or other fixed mounts.

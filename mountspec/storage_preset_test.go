@@ -41,6 +41,8 @@ func TestErgonStorageDefaultsRejectMountOverlaps(t *testing.T) {
 		"/cache/cargo",
 		"/artefacts",
 		"/artefacts/reports",
+		"/external",
+		"/external/plex-media",
 		"/var/cache/ergon",
 		"/var/cache/ergon/cargo",
 		"/var/lib/ergon/artefacts",
@@ -124,7 +126,11 @@ func TestErgonStorageDefaultsAllowsToolsetPrivateCachePath(t *testing.T) {
 }
 
 func TestErgonStorageDefaultsRejectReservedEnv(t *testing.T) {
-	for _, key := range ErgonStorageReservedEnv {
+	for _, pattern := range ErgonStorageReservedEnv {
+		key := pattern
+		if strings.HasSuffix(pattern, "*") {
+			key = strings.TrimSuffix(pattern, "*") + "EXAMPLE"
+		}
 		t.Run("layer:"+key, func(t *testing.T) {
 			cat := &Catalogue{
 				Layers: map[string]LayerSpec{
@@ -139,7 +145,7 @@ func TestErgonStorageDefaultsRejectReservedEnv(t *testing.T) {
 
 			err := ValidateCatalogue(cat)
 			if err == nil {
-				t.Fatalf("expected reserved env error for %q, got nil", key)
+				t.Fatalf("expected reserved env error for %q (pattern %q), got nil", key, pattern)
 			}
 			if !strings.Contains(err.Error(), "reserved") {
 				t.Fatalf("expected reserved env error for %q, got: %v", key, err)
@@ -165,11 +171,63 @@ func TestErgonStorageDefaultsRejectReservedEnv(t *testing.T) {
 
 			err := ValidateCatalogue(cat)
 			if err == nil {
-				t.Fatalf("expected reserved env error for toolset env %q, got nil", key)
+				t.Fatalf("expected reserved env error for toolset env %q (pattern %q), got nil", key, pattern)
 			}
 			if !strings.Contains(err.Error(), "reserved") {
 				t.Fatalf("expected reserved env error for toolset env %q, got: %v", key, err)
 			}
 		})
 	}
+}
+
+func TestReservedEnvPrefixPatterns(t *testing.T) {
+	t.Run("rejects matching layer default and toolset env", func(t *testing.T) {
+		for _, key := range []string{"FILEDECK_URL", "FILEDECK_MOUNT_ROOT", "AGENT_DEPOT_EXTERNAL_MOUNTS", "AGENT_DEPOT_EXTERNAL_ROOT"} {
+			cat := &Catalogue{
+				Layers: map[string]LayerSpec{
+					"tools": {
+						Reference: testDigestPin,
+						MountPath: "/opt/tools",
+						Default:   map[string]string{key: "val"},
+					},
+				},
+			}
+			ApplyErgonStorageDefaults(cat)
+			err := ValidateCatalogue(cat)
+			if err == nil || !strings.Contains(err.Error(), "reserved") {
+				t.Fatalf("expected reserved error for layer default %q, got: %v", key, err)
+			}
+		}
+	})
+
+	t.Run("allows non-matching env keys", func(t *testing.T) {
+		cat := &Catalogue{
+			Layers: map[string]LayerSpec{
+				"tools": {
+					Reference: testDigestPin,
+					MountPath: "/opt/tools",
+					Env: map[string]string{
+						"FILEDECK":             "1",
+						"MY_FILEDECK_URL":      "http://example.invalid",
+						"AGENT_DEPOT_EXTERNAL": "1",
+					},
+				},
+			},
+		}
+		ApplyErgonStorageDefaults(cat)
+		if err := ValidateCatalogue(cat); err != nil {
+			t.Fatalf("expected non-matching keys to pass validation, got: %v", err)
+		}
+	})
+
+	t.Run("rejects malformed wildcard patterns in reservedEnv", func(t *testing.T) {
+		for _, bad := range []string{"*", "FOO*BAR", "FOO_**", "123_*", ""} {
+			cat := &Catalogue{
+				ReservedEnv: []string{bad},
+			}
+			if err := ValidateCatalogue(cat); err == nil {
+				t.Fatalf("expected ValidateCatalogue to reject reservedEnv %q, got nil", bad)
+			}
+		}
+	})
 }

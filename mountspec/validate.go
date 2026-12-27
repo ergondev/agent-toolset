@@ -15,6 +15,7 @@ var (
 	toolsetNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
 	digestPinRe   = regexp.MustCompile(`@sha256:([0-9a-f]{64})$`)
 	envNameRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	reservedEnvRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\*?$`)
 	ociDomainRe   = regexp.MustCompile(`^(?:localhost|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*:[0-9]{1,5}|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+)$`)
 	ociPathCompRe = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._]|__|[-]*)[a-z0-9]+)*$`)
 	ociTagRe      = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
@@ -221,6 +222,18 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
+func isReservedEnv(key string, reserved map[string]struct{}) bool {
+	if _, ok := reserved[key]; ok {
+		return true
+	}
+	for pattern := range reserved {
+		if strings.HasSuffix(pattern, "*") && strings.HasPrefix(key, strings.TrimSuffix(pattern, "*")) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateLayer validates a single layer name and its specification against
 // naming, digest pinning, path normalisation, and reserved environment rules.
 func ValidateLayer(name string, layer LayerSpec, reservedEnv map[string]struct{}) error {
@@ -249,7 +262,7 @@ func ValidateLayer(name string, layer LayerSpec, reservedEnv map[string]struct{}
 		if !envNameRe.MatchString(k) {
 			return fmt.Errorf("layer %q env key %q is not a valid environment variable name", name, k)
 		}
-		if _, reserved := effectiveReserved[k]; reserved {
+		if isReservedEnv(k, effectiveReserved) {
 			return fmt.Errorf("layer %q env key %q is reserved", name, k)
 		}
 		if strings.ContainsRune(layer.Env[k], '\x00') {
@@ -260,7 +273,7 @@ func ValidateLayer(name string, layer LayerSpec, reservedEnv map[string]struct{}
 		if !envNameRe.MatchString(k) {
 			return fmt.Errorf("layer %q default key %q is not a valid environment variable name", name, k)
 		}
-		if _, reserved := effectiveReserved[k]; reserved {
+		if isReservedEnv(k, effectiveReserved) {
 			return fmt.Errorf("layer %q default key %q is reserved", name, k)
 		}
 		if _, exists := layer.Env[k]; exists {
@@ -339,7 +352,7 @@ func CheckLayers(cat *Catalogue, names []string, defaults map[string]string, fix
 		if !envNameRe.MatchString(k) {
 			return fmt.Errorf("default env key %q is not a valid environment variable name", k)
 		}
-		if _, isReserved := reserved[k]; isReserved {
+		if isReservedEnv(k, reserved) {
 			return fmt.Errorf("default env key %q is reserved", k)
 		}
 		if owner, exists := envOwner[k]; exists {
@@ -471,7 +484,7 @@ func ValidateToolset(cat *Catalogue, name string, ts ToolsetSpec) error {
 		if !envNameRe.MatchString(k) {
 			return fmt.Errorf("toolset %q env key %q is not a valid environment variable name", name, k)
 		}
-		if _, isReserved := reserved[k]; isReserved {
+		if isReservedEnv(k, reserved) {
 			return fmt.Errorf("toolset %q env key %q is reserved", name, k)
 		}
 		if strings.ContainsRune(ts.Env[k], '\x00') {
@@ -540,8 +553,8 @@ func ValidateCatalogue(cat *Catalogue) error {
 	}
 	reserved := cat.reservedEnvSet()
 	for i, k := range cat.ReservedEnv {
-		if !envNameRe.MatchString(k) {
-			return fmt.Errorf("reservedEnv[%d] %q is not a valid environment variable name", i, k)
+		if !reservedEnvRe.MatchString(k) {
+			return fmt.Errorf("reservedEnv[%d] %q is not a valid environment variable name or prefix pattern", i, k)
 		}
 	}
 	layerPrefix := cat.layerPrefix()
