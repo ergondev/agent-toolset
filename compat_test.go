@@ -172,11 +172,10 @@ func TestCompatibilityManifestValid(t *testing.T) {
 		}
 	}
 
-	if _, ok := manifest.Peers["agent-foundry"]; !ok {
-		t.Errorf("peers missing agent-foundry")
-	}
-	if _, ok := manifest.Peers["ergon"]; !ok {
-		t.Errorf("peers missing ergon")
+	for _, requiredPeer := range []string{"agent-foundry", "agent-resource", "agent-depot", "ergon"} {
+		if _, ok := manifest.Peers[requiredPeer]; !ok {
+			t.Errorf("peers missing %s", requiredPeer)
+		}
 	}
 }
 

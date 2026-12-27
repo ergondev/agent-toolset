@@ -133,3 +133,21 @@ toolset-mount upsert \
 ```
 
 You can also pass a full `ToolsetSpec` JSON document via `-entry entry.json`, and write to a separate destination with `-out <path>`. References supplied via `-reference` must be digest-pinned (`@sha256:<64 lowercase hex>`).
+
+## Unified Storage, Shared Cache, and Artefact Alignment
+
+`mountspec` manages **strictly read-only**, digest-pinned OCI image-volume layers. Writable workspaces, ephemeral scratch, node/cluster shared caches, and bucket-backed artefacts are owned by sibling runtime layers (`ergondev/agent-resource` and `ergondev/agent-depot`).
+
+To guarantee zero overlap between read-only OCI toolset layers and unified storage mounts, call `mountspec.ApplyErgonStorageDefaults(cat)` (or declare the same entries directly in `catalogue.json`):
+
+- **Canonical `fixedMounts`** (`mountspec.ErgonStorageFixedMounts`):
+  - `/workspace` — writable workspace mount
+  - `/scratch` — writable ephemeral scratch mount (volatile)
+  - `/cache` and `/var/cache/ergon` — node-shared / cluster-shared build and package caches
+  - `/artefacts` and `/var/lib/ergon/artefacts` — durable bucket-backed artefacts
+  - `/run/ergon/cache` — host build-cache relay sockets (also protected by built-in `/run`)
+- **Canonical `reservedEnv`** (`mountspec.ErgonStorageReservedEnv`):
+  - `AGENT_SCRATCH_DIR`, `AGENT_SCRATCH_EPHEMERAL`
+  - `ERGON_SCRATCH_DIR`, `ERGON_SCRATCH_EPHEMERAL`, `ERGON_SCRATCH_QUOTA_BYTES`, `ERGON_SCRATCH_RECLAIM_THRESHOLD_PCT`, `ERGON_SCRATCH_SOFT_QUOTA_PCT`, `ERGON_SCRATCH_TTL_SECONDS`
+  - `AGENT_DEPOT_URL`, `AGENT_DEPOT_CACHE_URL`, `AGENT_DEPOT_BUILD_CACHE_URL`, `AGENT_DEPOT_ARTEFACTS_DIR`, `AGENT_DEPOT_ARTEFACTS_URL`
+- **`ToolsetSpec.CachePath`**: remains a single toolset-scoped writable cache path (for example `/var/cache/media-gpu`) that does not overlap `/cache`, `/var/cache/ergon`, or other fixed mounts.
