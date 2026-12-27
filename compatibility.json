@@ -1,34 +1,37 @@
 {
-  "schema_version": 1,
+  "schemaVersion": "agent-foundry.compatibility.v1",
   "repository": "ergondev/agent-toolset",
-  "version": "0.3.0",
-  "independent_versioning": true,
+  "version": "0.3.1",
+  "nextVersion": "0.4.0",
   "contracts": {
-    "layer-builder-v1": {
-      "version": "1.0.0",
-      "stability": "stable"
-    },
-    "mountspec-v1": {
-      "version": "1.0.0",
-      "stability": "stable"
-    },
     "catalogue-v1": {
+      "schemaVersion": "agent-toolset.catalogue.v1",
       "version": "1.0.0",
-      "schema": "schemas/catalogue-v1.schema.json",
-      "stability": "stable"
+      "schemaPath": "schemas/catalogue-v1.schema.json",
+      "specPath": "docs/mount-contract.md"
+    },
+    "compatibility-v1": {
+      "schemaVersion": "agent-foundry.compatibility.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/compatibility-v1.schema.json",
+      "specPath": "docs/compatibility.md"
     }
   },
   "peers": {
-    "ergondev/agent-foundry": {
-      "version_range": ">=0.1.0 <1.0.0",
-      "tested_version": "0.1.0",
-      "role": "consumer",
-      "required": false
+    "agent-foundry": {
+      "repository": "ergondev/agent-foundry",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
     },
-    "ergondev/ergon": {
-      "version_range": ">=0.1.0 <1.0.0",
-      "role": "orchestrator",
-      "required": false
+    "ergon": {
+      "repository": "ergondev/ergon",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "catalogue-v1",
+        "compatibility-v1"
+      ]
     }
   }
 }

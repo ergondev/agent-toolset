@@ -1,115 +1,108 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ergondev/agent-toolset/schemas/compatibility-v1.schema.json",
-  "title": "Ergondev Peer Compatibility Manifest v1",
-  "description": "Declares repository version, exported contract versions, and compatible peer repository ranges for independent versioning across ergondev repositories.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "schema_version",
-    "repository",
-    "version",
-    "independent_versioning",
-    "contracts",
-    "peers"
-  ],
-  "properties": {
-    "schema_version": {
-      "type": "integer",
-      "const": 1,
-      "description": "Version of this compatibility manifest schema."
-    },
-    "repository": {
-      "$ref": "#/$defs/repoName",
-      "description": "GitHub repository identifier in owner/name form."
-    },
-    "version": {
-      "$ref": "#/$defs/semver",
-      "description": "Current semantic version of this repository."
-    },
-    "independent_versioning": {
-      "type": "boolean",
-      "description": "True when this repository releases on its own version cadence rather than in lockstep with peers."
-    },
-    "contracts": {
-      "type": "object",
-      "description": "Versioned contracts exported by this repository.",
-      "propertyNames": {
-        "type": "string",
-        "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
-      },
-      "additionalProperties": {
-        "$ref": "#/$defs/contractSpec"
-      }
-    },
-    "peers": {
-      "type": "object",
-      "description": "Compatible version ranges for peer repositories.",
-      "propertyNames": {
-        "$ref": "#/$defs/repoName"
-      },
-      "additionalProperties": {
-        "$ref": "#/$defs/peerSpec"
-      }
-    }
-  },
+  "title": "Agent Foundry Peer Compatibility Manifest (v1)",
+  "description": "Canonical v1 compatibility manifest aligned with ergondev/agent-foundry declaring repository version, nextVersion, contract versions, and compatible Cargo/SemVer ranges for sibling ecosystem repositories.",
+  "$ref": "#/$defs/CompatibilityManifestV1",
   "$defs": {
-    "repoName": {
+    "NonEmptyString": {
       "type": "string",
-      "pattern": "^[a-z0-9-]+/[a-z0-9._-]+$"
+      "minLength": 1,
+      "pattern": "\\S"
     },
-    "semver": {
+    "SemVer": {
       "type": "string",
       "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
     },
-    "versionRange": {
-      "type": "string",
-      "minLength": 1,
-      "pattern": "^(\\*|((>=|<=|>|<|=|\\^|~)?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?)( ((>=|<=|>|<|=|\\^|~)?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?))*)$"
-    },
-    "contractSpec": {
+    "ContractEntryV1": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "stability"],
+      "required": [
+        "schemaVersion",
+        "version",
+        "schemaPath",
+        "specPath"
+      ],
       "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
         "version": {
-          "$ref": "#/$defs/semver",
-          "description": "Semantic version of this contract."
+          "$ref": "#/$defs/SemVer"
         },
-        "schema": {
-          "type": "string",
-          "minLength": 1,
-          "pattern": "^(?!/)(?!.*\\.\\.)[^\\x00]+$",
-          "description": "Optional repository-relative path to the contract JSON Schema."
+        "schemaPath": {
+          "$ref": "#/$defs/NonEmptyString"
         },
-        "stability": {
-          "type": "string",
-          "enum": ["stable", "beta", "alpha", "experimental", "deprecated"],
-          "description": "Lifecycle stability level of this contract."
+        "specPath": {
+          "anyOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
         }
       }
     },
-    "peerSpec": {
+    "PeerEntryV1": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version_range", "role", "required"],
+      "required": [
+        "repository",
+        "versionRange",
+        "contracts"
+      ],
       "properties": {
-        "version_range": {
-          "$ref": "#/$defs/versionRange",
-          "description": "Space-separated semver comparator range supported for this peer."
+        "repository": {
+          "$ref": "#/$defs/NonEmptyString"
         },
-        "tested_version": {
-          "$ref": "#/$defs/semver",
-          "description": "Latest peer semantic version verified against this repository."
+        "versionRange": {
+          "$ref": "#/$defs/NonEmptyString",
+          "description": "Cargo/SemVer comparator range such as '>=0.1.0, <1.0.0'."
         },
-        "role": {
+        "contracts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NonEmptyString"
+          }
+        }
+      }
+    },
+    "CompatibilityManifestV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "repository",
+        "version",
+        "nextVersion",
+        "contracts",
+        "peers"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "agent-foundry.compatibility.v1"
+        },
+        "repository": {
           "type": "string",
-          "minLength": 1,
-          "description": "Relationship role of the peer repository (for example consumer, provider, or orchestrator)."
+          "pattern": "^[a-z0-9-]+/[a-z0-9._-]+$"
         },
-        "required": {
-          "type": "boolean",
-          "description": "True when this repository requires the peer at runtime or build time."
+        "version": {
+          "$ref": "#/$defs/SemVer"
+        },
+        "nextVersion": {
+          "$ref": "#/$defs/SemVer"
+        },
+        "contracts": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/ContractEntryV1"
+          }
+        },
+        "peers": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/PeerEntryV1"
+          }
         }
       }
     }
