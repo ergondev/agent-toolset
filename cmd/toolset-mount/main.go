@@ -337,7 +337,6 @@ func runAdd(args []string, stdout, stderr io.Writer) error {
 	stagingDir := fs.String("staging-dir", "", "optional POSIX staging root for atomic mid-turn staging and activation")
 	layerTar := fs.String("layer-tar", "", "optional path to tar/tar.gz layer archive (requires -staging-dir)")
 	layerDir := fs.String("layer-dir", "", "optional path to layer directory or OCI layout directory (requires -staging-dir)")
-	payloadDigest := fs.String("payload-digest", "", "optional sha256:<64 hex> payload digest for pre-extracted dir/tar when catalogue pins an OCI manifest")
 	allowUpgrade := fs.Bool("allow-upgrade", false, "allow atomic digest upgrade when package is already active at a different digest")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -361,12 +360,11 @@ func runAdd(args []string, stdout, stderr io.Writer) error {
 
 	if *stagingDir != "" {
 		plan, err := hotload.StageAndActivate(hotload.StageRequest{
-			Request:       baseReq,
-			StagingDir:    *stagingDir,
-			LayerTar:      *layerTar,
-			LayerDir:      *layerDir,
-			PayloadDigest: *payloadDigest,
-			AllowUpgrade:  *allowUpgrade,
+			Request:      baseReq,
+			StagingDir:   *stagingDir,
+			LayerTar:     *layerTar,
+			LayerDir:     *layerDir,
+			AllowUpgrade: *allowUpgrade,
 		})
 		if err != nil {
 			return err

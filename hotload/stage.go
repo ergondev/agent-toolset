@@ -45,10 +45,6 @@ type StageRequest struct {
 	//       whose manifest digest and every layer blob digest are verified before extraction.
 	// Mutually exclusive with LayerTar.
 	LayerDir string
-	// PayloadDigest is an optional sha256:<64 lowercase hex> digest for verifying
-	// a pre-extracted LayerDir or LayerTar payload when the catalogue pins an OCI
-	// manifest digest that differs from the local payload digest.
-	PayloadDigest string
 	// AllowUpgrade permits atomically flipping an already-active package symlink and env file
 	// when the catalogue pins a different digest than the currently active symlink.
 	AllowUpgrade bool
@@ -181,55 +177,164 @@ func detectOCILayout(dir string) (bool, error) {
 	return true, nil
 }
 
-func verifyOCIBlob(layoutDir string, desc ociDescriptor, role string) (string, error) {
+func copyAndHashToTempFile(srcPath, tempDir, pattern string) (tmpPath, digest string, size int64, err error) {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("open layer payload %q: %w", srcPath, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return "", "", 0, fmt.Errorf("stat layer payload %q: %w", srcPath, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", "", 0, fmt.Errorf("%w: layer payload %q is not a regular file", ErrDigestMismatch, srcPath)
+	}
+
+	tmp, err := os.CreateTemp(tempDir, pattern)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("create private staging temp file: %w", err)
+	}
+	tmpPath = tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", "", 0, fmt.Errorf("chmod private staging temp file: %w", err)
+	}
+
+	h := sha256.New()
+	n, err := io.Copy(tmp, io.TeeReader(f, h))
+	if err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", "", 0, fmt.Errorf("stream layer payload %q: %w", srcPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return "", "", 0, fmt.Errorf("close private staging temp file: %w", err)
+	}
+	return tmpPath, "sha256:" + hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func readAndVerifyOCIBlobBytes(layoutDir string, desc ociDescriptor, role string) ([]byte, error) {
+	if err := validateDigestFormat(desc.Digest); err != nil {
+		return nil, fmt.Errorf("OCI %s digest invalid: %w", role, err)
+	}
+	hexPart := strings.TrimPrefix(desc.Digest, "sha256:")
+	blobPath := filepath.Join(layoutDir, "blobs", "sha256", hexPart)
+	f, err := os.Open(blobPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: OCI %s blob %s missing: %v", ErrDigestMismatch, role, desc.Digest, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("%w: stat OCI %s blob %s: %v", ErrDigestMismatch, role, desc.Digest, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: OCI %s blob %s is not a regular file", ErrDigestMismatch, role, desc.Digest)
+	}
+
+	h := sha256.New()
+	data, err := io.ReadAll(io.TeeReader(f, h))
+	if err != nil {
+		return nil, fmt.Errorf("read OCI %s blob %s: %w", role, desc.Digest, err)
+	}
+	if desc.Size > 0 && int64(len(data)) != desc.Size {
+		return nil, fmt.Errorf("%w: OCI %s blob %s size mismatch (got %d, want %d)", ErrDigestMismatch, role, desc.Digest, len(data), desc.Size)
+	}
+	gotDigest := "sha256:" + hex.EncodeToString(h.Sum(nil))
+	if gotDigest != desc.Digest {
+		return nil, fmt.Errorf("%w: OCI %s blob digest mismatch (got %s, want %s)", ErrDigestMismatch, role, gotDigest, desc.Digest)
+	}
+	return data, nil
+}
+
+func verifyOCIBlobStream(layoutDir string, desc ociDescriptor, role string) error {
+	if err := validateDigestFormat(desc.Digest); err != nil {
+		return fmt.Errorf("OCI %s digest invalid: %w", role, err)
+	}
+	hexPart := strings.TrimPrefix(desc.Digest, "sha256:")
+	blobPath := filepath.Join(layoutDir, "blobs", "sha256", hexPart)
+	f, err := os.Open(blobPath)
+	if err != nil {
+		return fmt.Errorf("%w: OCI %s blob %s missing: %v", ErrDigestMismatch, role, desc.Digest, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("%w: stat OCI %s blob %s: %v", ErrDigestMismatch, role, desc.Digest, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: OCI %s blob %s is not a regular file", ErrDigestMismatch, role, desc.Digest)
+	}
+
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return fmt.Errorf("hash OCI %s blob %s: %w", role, desc.Digest, err)
+	}
+	if desc.Size > 0 && n != desc.Size {
+		return fmt.Errorf("%w: OCI %s blob %s size mismatch (got %d, want %d)", ErrDigestMismatch, role, desc.Digest, n, desc.Size)
+	}
+	gotDigest := "sha256:" + hex.EncodeToString(h.Sum(nil))
+	if gotDigest != desc.Digest {
+		return fmt.Errorf("%w: OCI %s blob digest mismatch (got %s, want %s)", ErrDigestMismatch, role, gotDigest, desc.Digest)
+	}
+	return nil
+}
+
+func stageAndVerifyOCIBlob(layoutDir string, desc ociDescriptor, role, tempDir string) (string, error) {
 	if err := validateDigestFormat(desc.Digest); err != nil {
 		return "", fmt.Errorf("OCI %s digest invalid: %w", role, err)
 	}
 	hexPart := strings.TrimPrefix(desc.Digest, "sha256:")
 	blobPath := filepath.Join(layoutDir, "blobs", "sha256", hexPart)
-	fi, err := os.Stat(blobPath)
+	tmpPath, gotDigest, n, err := copyAndHashToTempFile(blobPath, tempDir, ".tmp-oci-layer-*")
 	if err != nil {
-		return "", fmt.Errorf("%w: OCI %s blob %s missing: %v", ErrDigestMismatch, role, desc.Digest, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("%w: OCI %s blob %s is not a regular file", ErrDigestMismatch, role, desc.Digest)
-	}
-	if desc.Size > 0 && fi.Size() != desc.Size {
-		return "", fmt.Errorf("%w: OCI %s blob %s size mismatch (got %d, want %d)", ErrDigestMismatch, role, desc.Digest, fi.Size(), desc.Size)
-	}
-	gotDigest, err := HashFile(blobPath)
-	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrDigestMismatch) {
+			return "", fmt.Errorf("%w: OCI %s blob %s invalid: %v", ErrDigestMismatch, role, desc.Digest, err)
+		}
 		return "", err
 	}
+	if desc.Size > 0 && n != desc.Size {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("%w: OCI %s blob %s size mismatch (got %d, want %d)", ErrDigestMismatch, role, desc.Digest, n, desc.Size)
+	}
 	if gotDigest != desc.Digest {
+		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("%w: OCI %s blob digest mismatch (got %s, want %s)", ErrDigestMismatch, role, gotDigest, desc.Digest)
 	}
-	return blobPath, nil
+	return tmpPath, nil
 }
 
-func resolveOCILayoutBlobs(layoutDir, pinnedDigest string) ([]string, error) {
+func resolveAndStageOCILayoutBlobs(layoutDir, pinnedDigest, tempDir string) ([]string, func(), error) {
 	layoutBytes, err := os.ReadFile(filepath.Join(layoutDir, "oci-layout"))
 	if err != nil {
-		return nil, fmt.Errorf("read oci-layout: %w", err)
+		return nil, nil, fmt.Errorf("read oci-layout: %w", err)
 	}
 	var lf ociLayoutFile
 	if err := json.Unmarshal(layoutBytes, &lf); err != nil {
-		return nil, fmt.Errorf("parse oci-layout: %w", err)
+		return nil, nil, fmt.Errorf("parse oci-layout: %w", err)
 	}
 	if lf.ImageLayoutVersion != "1.0.0" {
-		return nil, fmt.Errorf("unsupported oci-layout version %q", lf.ImageLayoutVersion)
+		return nil, nil, fmt.Errorf("unsupported oci-layout version %q", lf.ImageLayoutVersion)
 	}
 
 	indexBytes, err := os.ReadFile(filepath.Join(layoutDir, "index.json"))
 	if err != nil {
-		return nil, fmt.Errorf("read OCI index.json: %w", err)
+		return nil, nil, fmt.Errorf("read OCI index.json: %w", err)
 	}
 	var idx ociIndex
 	if err := json.Unmarshal(indexBytes, &idx); err != nil {
-		return nil, fmt.Errorf("parse OCI index.json: %w", err)
+		return nil, nil, fmt.Errorf("parse OCI index.json: %w", err)
 	}
 	if len(idx.Manifests) == 0 {
-		return nil, fmt.Errorf("%w: OCI index.json in %q contains no manifests", ErrDigestMismatch, layoutDir)
+		return nil, nil, fmt.Errorf("%w: OCI index.json in %q contains no manifests", ErrDigestMismatch, layoutDir)
 	}
 
 	var matchedDesc *ociDescriptor
@@ -240,39 +345,41 @@ func resolveOCILayoutBlobs(layoutDir, pinnedDigest string) ([]string, error) {
 		}
 	}
 	if matchedDesc == nil {
-		return nil, fmt.Errorf("%w: OCI index.json in %q does not contain pinned manifest %s", ErrDigestMismatch, layoutDir, pinnedDigest)
+		return nil, nil, fmt.Errorf("%w: OCI index.json in %q does not contain pinned manifest %s", ErrDigestMismatch, layoutDir, pinnedDigest)
 	}
 
-	manifestPath, err := verifyOCIBlob(layoutDir, *matchedDesc, "manifest")
+	manifestBytes, err := readAndVerifyOCIBlobBytes(layoutDir, *matchedDesc, "manifest")
 	if err != nil {
-		return nil, err
-	}
-	manifestBytes, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return nil, fmt.Errorf("read OCI manifest %s: %w", pinnedDigest, err)
+		return nil, nil, err
 	}
 	var manifest ociManifest
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return nil, fmt.Errorf("parse OCI manifest %s: %w", pinnedDigest, err)
+		return nil, nil, fmt.Errorf("parse OCI manifest %s: %w", pinnedDigest, err)
 	}
 	if len(manifest.Layers) == 0 {
-		return nil, fmt.Errorf("OCI manifest %s contains no layers", pinnedDigest)
+		return nil, nil, fmt.Errorf("OCI manifest %s contains no layers", pinnedDigest)
 	}
 	if manifest.Config.Digest != "" {
-		if _, err := verifyOCIBlob(layoutDir, manifest.Config, "config"); err != nil {
-			return nil, err
+		if err := verifyOCIBlobStream(layoutDir, manifest.Config, "config"); err != nil {
+			return nil, nil, err
 		}
 	}
 
 	layerBlobs := make([]string, 0, len(manifest.Layers))
-	for i, ld := range manifest.Layers {
-		blobPath, err := verifyOCIBlob(layoutDir, ld, fmt.Sprintf("layer[%d]", i))
-		if err != nil {
-			return nil, err
+	cleanup := func() {
+		for _, p := range layerBlobs {
+			_ = os.Remove(p)
 		}
-		layerBlobs = append(layerBlobs, blobPath)
 	}
-	return layerBlobs, nil
+	for i, ld := range manifest.Layers {
+		tmpBlobPath, err := stageAndVerifyOCIBlob(layoutDir, ld, fmt.Sprintf("layer[%d]", i), tempDir)
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		layerBlobs = append(layerBlobs, tmpBlobPath)
+	}
+	return layerBlobs, cleanup, nil
 }
 
 func acquireStageLock(stagingDir string) (func(), error) {
@@ -416,70 +523,6 @@ func StageAndActivate(req StageRequest) (*Plan, error) {
 		return nil, fmt.Errorf("package %q: %w", pkg, err)
 	}
 
-	// Verify payload digest fail-closed whenever a tar, OCI layout, or dir payload is supplied.
-	if req.PayloadDigest != "" {
-		if err := validateDigestFormat(req.PayloadDigest); err != nil {
-			return nil, fmt.Errorf("package %q: invalid payloadDigest: %w", pkg, err)
-		}
-	}
-	observed := req.ObservedDigest
-	var ociLayerBlobs []string
-	var expectedTreeDigest string
-	if req.LayerTar != "" {
-		fileDigest, err := HashFile(req.LayerTar)
-		if err != nil {
-			return nil, fmt.Errorf("package %q: %w", pkg, err)
-		}
-		if req.PayloadDigest != "" {
-			if fileDigest != req.PayloadDigest {
-				return nil, fmt.Errorf("%w: archive digest %s does not match payloadDigest %s", ErrDigestMismatch, fileDigest, req.PayloadDigest)
-			}
-		} else {
-			if observed != "" && observed != fileDigest {
-				return nil, fmt.Errorf("%w: observed digest %s does not match archive digest %s", ErrDigestMismatch, observed, fileDigest)
-			}
-			observed = fileDigest
-		}
-	} else if req.LayerDir != "" {
-		isOCI, err := detectOCILayout(req.LayerDir)
-		if err != nil {
-			return nil, fmt.Errorf("package %q: %w", pkg, err)
-		}
-		if isOCI {
-			ociLayerBlobs, err = resolveOCILayoutBlobs(req.LayerDir, digest)
-			if err != nil {
-				return nil, fmt.Errorf("package %q: %w", pkg, err)
-			}
-			if observed != "" && observed != digest {
-				return nil, fmt.Errorf("%w: observed digest %s does not match OCI manifest digest %s", ErrDigestMismatch, observed, digest)
-			}
-			observed = digest
-			if req.PayloadDigest != "" {
-				expectedTreeDigest = req.PayloadDigest
-			}
-		} else {
-			dirDigest, err := HashDir(req.LayerDir)
-			if err != nil {
-				return nil, fmt.Errorf("package %q: %w", pkg, err)
-			}
-			expectedTreeDigest = dirDigest
-			if req.PayloadDigest != "" {
-				if dirDigest != req.PayloadDigest {
-					return nil, fmt.Errorf("%w: directory digest %s does not match payloadDigest %s", ErrDigestMismatch, dirDigest, req.PayloadDigest)
-				}
-			} else {
-				if observed != "" && observed != dirDigest {
-					return nil, fmt.Errorf("%w: observed digest %s does not match directory digest %s", ErrDigestMismatch, observed, dirDigest)
-				}
-				observed = dirDigest
-			}
-		}
-	}
-
-	if err := verifyDigestIntegrity(layer.Reference, digest, req.ExpectedDigest, observed, req.VerifyDigest); err != nil {
-		return nil, fmt.Errorf("package %q: %w", pkg, err)
-	}
-
 	// Acquire an exclusive POSIX flock on <staging-root>/.stage.lock for the full
 	// duration of staging and activation so concurrent adds cannot race or bypass AllowUpgrade.
 	unlock, err := acquireStageLock(stagingDir)
@@ -497,13 +540,82 @@ func StageAndActivate(req StageRequest) (*Plan, error) {
 		}
 	}
 
+	hexDigest := strings.TrimPrefix(digest, "sha256:")
+
+	// Copy/stream-verify the payload into private staging temp files/dirs inside
+	// <stagingDir>/layers before verifying its digest against the catalogue pin,
+	// eliminating any TOCTOU window between verification and extraction/promotion.
+	observed := req.ObservedDigest
+	var verifiedTarPath string
+	var verifiedOCIBlobs []string
+	var verifiedDirTmp string
+	var expectedTreeDigest string
+	defer func() {
+		if verifiedTarPath != "" {
+			_ = os.Remove(verifiedTarPath)
+		}
+		if verifiedDirTmp != "" {
+			_ = removeAllWritable(verifiedDirTmp)
+		}
+	}()
+
+	if req.LayerTar != "" {
+		tmpTar, fileDigest, _, err := copyAndHashToTempFile(req.LayerTar, layersDir, ".tmp-tar-"+hexDigest[:12]+"-*")
+		if err != nil {
+			return nil, fmt.Errorf("package %q: %w", pkg, err)
+		}
+		verifiedTarPath = tmpTar
+		if observed != "" && observed != fileDigest {
+			return nil, fmt.Errorf("%w: observed digest %s does not match archive digest %s", ErrDigestMismatch, observed, fileDigest)
+		}
+		observed = fileDigest
+	} else if req.LayerDir != "" {
+		isOCI, err := detectOCILayout(req.LayerDir)
+		if err != nil {
+			return nil, fmt.Errorf("package %q: %w", pkg, err)
+		}
+		if isOCI {
+			var cleanupOCI func()
+			verifiedOCIBlobs, cleanupOCI, err = resolveAndStageOCILayoutBlobs(req.LayerDir, digest, layersDir)
+			if err != nil {
+				return nil, fmt.Errorf("package %q: %w", pkg, err)
+			}
+			defer cleanupOCI()
+			if observed != "" && observed != digest {
+				return nil, fmt.Errorf("%w: observed digest %s does not match OCI manifest digest %s", ErrDigestMismatch, observed, digest)
+			}
+			observed = digest
+		} else {
+			tmpDir, err := os.MkdirTemp(layersDir, ".stage-dir-"+hexDigest[:12]+"-*")
+			if err != nil {
+				return nil, fmt.Errorf("create temp staging dir: %w", err)
+			}
+			verifiedDirTmp = tmpDir
+			if err := copyDirSafe(req.LayerDir, verifiedDirTmp); err != nil {
+				return nil, fmt.Errorf("package %q: %w", pkg, err)
+			}
+			dirDigest, err := HashDir(verifiedDirTmp)
+			if err != nil {
+				return nil, fmt.Errorf("package %q: %w", pkg, err)
+			}
+			expectedTreeDigest = dirDigest
+			if observed != "" && observed != dirDigest {
+				return nil, fmt.Errorf("%w: observed digest %s does not match directory digest %s", ErrDigestMismatch, observed, dirDigest)
+			}
+			observed = dirDigest
+		}
+	}
+
+	if err := verifyDigestIntegrity(layer.Reference, digest, req.ExpectedDigest, observed, req.VerifyDigest); err != nil {
+		return nil, fmt.Errorf("package %q: %w", pkg, err)
+	}
+
 	// Discover already-active staged layers from <StagingDir>/active/*.
 	discoveredActive, err := readActiveStagedLayers(activeDir)
 	if err != nil {
 		return nil, err
 	}
 
-	hexDigest := strings.TrimPrefix(digest, "sha256:")
 	layerDest := filepath.Join(layersDir, hexDigest)
 	activeLink := filepath.Join(activeDir, pkg)
 	envFile := filepath.Join(envDir, pkg+".env")
@@ -593,8 +705,12 @@ func StageAndActivate(req StageRequest) (*Plan, error) {
 	}
 
 	// Stage payload into <StagingDir>/layers/<sha256-hex> if not already present (verifying integrity if present).
-	if err := ensureLayerStaged(layersDir, layerDest, digest, req.LayerTar, req.LayerDir, ociLayerBlobs, expectedTreeDigest); err != nil {
+	promotedDir, err := ensureLayerStaged(layersDir, layerDest, digest, verifiedTarPath, verifiedDirTmp, verifiedOCIBlobs, expectedTreeDigest)
+	if err != nil {
 		return nil, err
+	}
+	if promotedDir {
+		verifiedDirTmp = ""
 	}
 
 	// Atomically flip <StagingDir>/active/<pkg> -> ../layers/<sha256-hex>.
@@ -661,70 +777,84 @@ func readActiveStagedLayers(activeDir string) (map[string]string, error) {
 	return out, nil
 }
 
-func ensureLayerStaged(layersDir, layerDest, digest, layerTar, layerDir string, ociLayerBlobs []string, expectedTreeDigest string) error {
+func ensureLayerStaged(layersDir, layerDest, digest, verifiedTarPath, verifiedDirTmp string, verifiedOCIBlobs []string, expectedTreeDigest string) (promotedDir bool, err error) {
 	hexDigest := strings.TrimPrefix(digest, "sha256:")
 	if _, err := os.Lstat(layerDest); err == nil {
 		// Never blindly trust an existing staged directory; verify its integrity fail-closed.
-		return verifyStagedLayerIntegrity(layersDir, layerDest, digest, expectedTreeDigest)
+		return false, verifyStagedLayerIntegrity(layersDir, layerDest, digest, expectedTreeDigest)
 	}
-	if layerTar == "" && layerDir == "" && len(ociLayerBlobs) == 0 {
-		return fmt.Errorf("layer %s is not staged and neither layerTar nor layerDir was provided", hexDigest)
+	if verifiedTarPath == "" && verifiedDirTmp == "" && len(verifiedOCIBlobs) == 0 {
+		return false, fmt.Errorf("layer %s is not staged and neither layerTar nor layerDir was provided", hexDigest)
 	}
 
-	tmpDir, err := os.MkdirTemp(layersDir, ".stage-"+hexDigest[:12]+"-*")
-	if err != nil {
-		return fmt.Errorf("create temp staging dir: %w", err)
+	var tmpDir string
+	ownsTmpDir := false
+	if verifiedDirTmp != "" {
+		// Directory payload was already copied into a private temp dir and verified.
+		tmpDir = verifiedDirTmp
+	} else {
+		tmpDir, err = os.MkdirTemp(layersDir, ".stage-"+hexDigest[:12]+"-*")
+		if err != nil {
+			return false, fmt.Errorf("create temp staging dir: %w", err)
+		}
+		ownsTmpDir = true
 	}
-	cleanup := true
+	cleanup := ownsTmpDir
 	defer func() {
 		if cleanup {
-			_ = os.RemoveAll(tmpDir)
+			_ = removeAllWritable(tmpDir)
 		}
 	}()
 
 	switch {
-	case len(ociLayerBlobs) > 0:
-		for _, blobPath := range ociLayerBlobs {
-			if err := extractTarSafe(blobPath, tmpDir); err != nil {
-				return err
+	case len(verifiedOCIBlobs) > 0:
+		dirModes := make(map[string]os.FileMode)
+		for _, blobPath := range verifiedOCIBlobs {
+			if err := extractTarSafe(blobPath, tmpDir, true, dirModes); err != nil {
+				return false, err
 			}
 		}
-	case layerTar != "":
-		if err := extractTarSafe(layerTar, tmpDir); err != nil {
-			return err
+		if err := applyDirModesBottomUp(tmpDir, dirModes); err != nil {
+			return false, err
+		}
+	case verifiedTarPath != "":
+		dirModes := make(map[string]os.FileMode)
+		if err := extractTarSafe(verifiedTarPath, tmpDir, false, dirModes); err != nil {
+			return false, err
+		}
+		if err := applyDirModesBottomUp(tmpDir, dirModes); err != nil {
+			return false, err
 		}
 	default:
-		if err := copyDirSafe(layerDir, tmpDir); err != nil {
-			return err
-		}
+		// verifiedDirTmp already populated and mode-restored by copyDirSafe.
 	}
 
 	if err := verifyTreeSymlinksContained(tmpDir); err != nil {
-		return err
+		return false, err
 	}
-	treeDigest, err := HashDir(tmpDir)
-	if err != nil {
-		return err
-	}
-	if expectedTreeDigest != "" && treeDigest != expectedTreeDigest {
-		return fmt.Errorf("%w: staged tree digest %s does not match expected payload digest %s", ErrDigestMismatch, treeDigest, expectedTreeDigest)
+	treeDigest := expectedTreeDigest
+	if treeDigest == "" {
+		treeDigest, err = HashDir(tmpDir)
+		if err != nil {
+			return false, err
+		}
 	}
 
 	if err := fsyncTree(tmpDir); err != nil {
-		return err
+		return false, err
 	}
 	if err := writeLayerSealAtomic(layersDir, digest, treeDigest); err != nil {
-		return err
+		return false, err
 	}
 
 	if err := os.Rename(tmpDir, layerDest); err != nil {
 		if _, statErr := os.Lstat(layerDest); statErr == nil {
-			return verifyStagedLayerIntegrity(layersDir, layerDest, digest, expectedTreeDigest)
+			return false, verifyStagedLayerIntegrity(layersDir, layerDest, digest, expectedTreeDigest)
 		}
-		return fmt.Errorf("promote staged layer to %q: %w", layerDest, err)
+		return false, fmt.Errorf("promote staged layer to %q: %w", layerDest, err)
 	}
 	cleanup = false
-	return fsyncDir(layersDir)
+	return verifiedDirTmp != "", fsyncDir(layersDir)
 }
 
 func flipSymlinkAtomic(activeDir, activeLink, pkg, target string) error {
@@ -946,7 +1076,104 @@ func verifyTreeSymlinksContained(rootDir string) error {
 	})
 }
 
-func extractTarSafe(tarPath, destDir string) error {
+func verifyRealDirIfExists(rootDir, relDir string) (bool, error) {
+	if relDir == "" || relDir == "." {
+		return true, nil
+	}
+	parts := strings.Split(relDir, "/")
+	cur := rootDir
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("lstat %q: %w", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("unsafe archive path %q: component %q traverses existing symlink", relDir, strings.Join(parts[:i+1], "/"))
+		}
+		if !fi.IsDir() {
+			return false, fmt.Errorf("unsafe archive path %q: component %q is not a directory", relDir, strings.Join(parts[:i+1], "/"))
+		}
+	}
+	return true, nil
+}
+
+func removeAllWritable(root string) error {
+	fi, err := os.Lstat(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if d.IsDir() && d.Type()&os.ModeSymlink == 0 {
+				_ = os.Chmod(p, 0o700)
+			}
+			return nil
+		})
+	}
+	return os.RemoveAll(root)
+}
+
+func applyDirModesBottomUp(rootDir string, dirModes map[string]os.FileMode) error {
+	if len(dirModes) == 0 {
+		return nil
+	}
+	rels := make([]string, 0, len(dirModes))
+	for rel := range dirModes {
+		rels = append(rels, rel)
+	}
+	sort.Slice(rels, func(i, j int) bool {
+		di := strings.Count(rels[i], "/")
+		dj := strings.Count(rels[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		return rels[i] > rels[j]
+	})
+	for _, rel := range rels {
+		full := filepath.Join(rootDir, filepath.FromSlash(rel))
+		fi, err := os.Lstat(full)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("lstat %q: %w", full, err)
+		}
+		if fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+			if err := os.Chmod(full, dirModes[rel]&0o777); err != nil {
+				return fmt.Errorf("chmod dir %q: %w", full, err)
+			}
+		}
+	}
+	return nil
+}
+
+func pruneDirModes(dirModes map[string]os.FileMode, relPrefix string) {
+	if dirModes == nil {
+		return
+	}
+	delete(dirModes, relPrefix)
+	prefix := relPrefix + "/"
+	for k := range dirModes {
+		if strings.HasPrefix(k, prefix) {
+			delete(dirModes, k)
+		}
+	}
+}
+
+func extractTarSafe(tarPath, destDir string, handleWhiteouts bool, dirModes map[string]os.FileMode) error {
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return fmt.Errorf("open layer archive %q: %w", tarPath, err)
@@ -971,6 +1198,15 @@ func extractTarSafe(tarPath, destDir string) error {
 		r = gz
 	}
 
+	currentLayerPaths := make(map[string]bool)
+	markCurrentLayer := func(rel string) {
+		cur := rel
+		for cur != "" && cur != "." {
+			currentLayerPaths[cur] = true
+			cur = path.Dir(cur)
+		}
+	}
+
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -987,8 +1223,70 @@ func extractTarSafe(tarPath, destDir string) error {
 		if rel == "" {
 			continue
 		}
-		targetPath := filepath.Join(destDir, filepath.FromSlash(rel))
 		parentRel := path.Dir(rel)
+		base := path.Base(rel)
+
+		if handleWhiteouts && strings.HasPrefix(base, ".wh.") {
+			exists, err := verifyRealDirIfExists(destDir, parentRel)
+			if err != nil {
+				return err
+			}
+			if base == ".wh..wh..opq" {
+				if exists {
+					parentFull := destDir
+					if parentRel != "." {
+						parentFull = filepath.Join(destDir, filepath.FromSlash(parentRel))
+					}
+					entries, err := os.ReadDir(parentFull)
+					if err != nil {
+						return fmt.Errorf("read dir for opaque whiteout %q: %w", rel, err)
+					}
+					for _, e := range entries {
+						childRel := e.Name()
+						if parentRel != "." {
+							childRel = path.Join(parentRel, e.Name())
+						}
+						if currentLayerPaths[childRel] {
+							continue
+						}
+						if err := removeAllWritable(filepath.Join(parentFull, e.Name())); err != nil {
+							return fmt.Errorf("apply opaque whiteout %q: %w", rel, err)
+						}
+						pruneDirModes(dirModes, childRel)
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(base, ".wh..wh.") {
+				// Ignore other OCI/AUFS special metadata markers without writing them.
+				continue
+			}
+			targetName := strings.TrimPrefix(base, ".wh.")
+			if targetName == "" || targetName == "." || targetName == ".." || strings.ContainsAny(targetName, "/\\") {
+				return fmt.Errorf("unsafe archive whiteout path %q", hdr.Name)
+			}
+			whiteoutRel := targetName
+			if parentRel != "." {
+				whiteoutRel = path.Join(parentRel, targetName)
+			}
+			if _, err := validateSafeRelEntry(whiteoutRel); err != nil {
+				return err
+			}
+			if exists {
+				targetFull := filepath.Join(destDir, filepath.FromSlash(whiteoutRel))
+				if _, lerr := os.Lstat(targetFull); lerr == nil {
+					if err := removeAllWritable(targetFull); err != nil {
+						return fmt.Errorf("apply whiteout %q: %w", rel, err)
+					}
+					pruneDirModes(dirModes, whiteoutRel)
+				} else if !errors.Is(lerr, os.ErrNotExist) {
+					return fmt.Errorf("lstat whiteout target %q: %w", targetFull, lerr)
+				}
+			}
+			continue
+		}
+
+		targetPath := filepath.Join(destDir, filepath.FromSlash(rel))
 		safeMode := os.FileMode(hdr.Mode) & 0o777
 
 		switch hdr.Typeflag {
@@ -996,6 +1294,10 @@ func extractTarSafe(tarPath, destDir string) error {
 			if err := ensureRealDirs(destDir, rel, safeMode); err != nil {
 				return err
 			}
+			if dirModes != nil {
+				dirModes[rel] = safeMode
+			}
+			markCurrentLayer(rel)
 		case tar.TypeReg, tar.TypeRegA:
 			if err := ensureRealDirs(destDir, parentRel, 0o755); err != nil {
 				return err
@@ -1004,16 +1306,25 @@ func extractTarSafe(tarPath, destDir string) error {
 				if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 					return fmt.Errorf("unsafe archive path %q: target exists as non-regular entry", rel)
 				}
+				if fi.Mode().Perm()&0o200 == 0 {
+					if err := os.Chmod(targetPath, 0o600); err != nil {
+						return fmt.Errorf("chmod existing %q: %w", targetPath, err)
+					}
+				}
 			} else if !errors.Is(lerr, os.ErrNotExist) {
 				return fmt.Errorf("lstat %q: %w", targetPath, lerr)
 			}
-			out, err := root.OpenFile(filepath.FromSlash(rel), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, safeMode)
+			out, err := root.OpenFile(filepath.FromSlash(rel), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
 				return fmt.Errorf("create %q: %w", targetPath, err)
 			}
 			if _, err := io.Copy(out, tr); err != nil {
 				_ = out.Close()
 				return fmt.Errorf("extract %q: %w", targetPath, err)
+			}
+			if err := out.Chmod(safeMode); err != nil {
+				_ = out.Close()
+				return fmt.Errorf("chmod %q: %w", targetPath, err)
 			}
 			if err := out.Sync(); err != nil {
 				_ = out.Close()
@@ -1022,6 +1333,7 @@ func extractTarSafe(tarPath, destDir string) error {
 			if err := out.Close(); err != nil {
 				return fmt.Errorf("close %q: %w", targetPath, err)
 			}
+			markCurrentLayer(rel)
 		case tar.TypeSymlink:
 			if err := validateContainedSymlink(rel, hdr.Linkname); err != nil {
 				return err
@@ -1037,6 +1349,7 @@ func extractTarSafe(tarPath, destDir string) error {
 			if err := os.Symlink(hdr.Linkname, targetPath); err != nil {
 				return fmt.Errorf("symlink %q: %w", targetPath, err)
 			}
+			markCurrentLayer(rel)
 		case tar.TypeLink:
 			return fmt.Errorf("unsafe tar hardlink entry %q -> %q is rejected", hdr.Name, hdr.Linkname)
 		default:
@@ -1048,6 +1361,7 @@ func extractTarSafe(tarPath, destDir string) error {
 
 func copyDirSafe(srcDir, destDir string) error {
 	cleanSrc := filepath.Clean(srcDir)
+	dirModes := make(map[string]os.FileMode)
 	err := filepath.WalkDir(cleanSrc, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -1073,7 +1387,11 @@ func copyDirSafe(srcDir, destDir string) error {
 		safePerm := mode.Perm() & 0o777
 		switch {
 		case mode.IsDir():
-			return ensureRealDirs(destDir, relSlash, safePerm)
+			if err := ensureRealDirs(destDir, relSlash, safePerm); err != nil {
+				return err
+			}
+			dirModes[relSlash] = safePerm
+			return nil
 		case mode.IsRegular():
 			if err := ensureRealDirs(destDir, parentRel, 0o755); err != nil {
 				return err
@@ -1083,11 +1401,15 @@ func copyDirSafe(srcDir, destDir string) error {
 				return err
 			}
 			defer in.Close()
-			out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, safePerm)
+			out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
 				return err
 			}
 			if _, err := io.Copy(out, in); err != nil {
+				_ = out.Close()
+				return err
+			}
+			if err := out.Chmod(safePerm); err != nil {
 				_ = out.Close()
 				return err
 			}
@@ -1113,6 +1435,9 @@ func copyDirSafe(srcDir, destDir string) error {
 		}
 	})
 	if err != nil {
+		return err
+	}
+	if err := applyDirModesBottomUp(destDir, dirModes); err != nil {
 		return err
 	}
 	return verifyTreeSymlinksContained(destDir)
