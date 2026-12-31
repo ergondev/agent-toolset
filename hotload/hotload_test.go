@@ -3,10 +3,14 @@ package hotload
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ergondev/agent-toolset/mountspec"
@@ -572,5 +576,527 @@ func TestStageRejectsTarTraversal(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "unsafe archive path") {
 		t.Fatalf("expected unsafe archive path error, got %v", err)
+	}
+}
+
+type tarEntrySpec struct {
+	name     string
+	typeflag byte
+	body     string
+	linkname string
+}
+
+func makeOrderedTarGz(t *testing.T, entries []tarEntrySpec) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "custom.tar.gz")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name:     e.name,
+			Mode:     0o755,
+			Typeflag: e.typeflag,
+			Linkname: e.linkname,
+			Size:     int64(len(e.body)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if len(e.body) > 0 {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestStageRejectsChainedSymlinkTarEscape(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries []tarEntrySpec
+		wantSub string
+	}{
+		{
+			name: "parent path traverses existing symlink",
+			entries: []tarEntrySpec{
+				{name: "sub", typeflag: tar.TypeDir},
+				{name: "sub/link", typeflag: tar.TypeSymlink, linkname: ".."},
+				{name: "sub/link/escaped.txt", typeflag: tar.TypeReg, body: "pwned"},
+			},
+			wantSub: "traverses existing symlink",
+		},
+		{
+			name: "chained symlink creates escaping symlink via parent",
+			entries: []tarEntrySpec{
+				{name: "a", typeflag: tar.TypeDir},
+				{name: "a/hop", typeflag: tar.TypeSymlink, linkname: ".."},
+				{name: "a/hop/evil", typeflag: tar.TypeSymlink, linkname: "../outside"},
+			},
+			wantSub: "traverses existing symlink",
+		},
+		{
+			name: "multi-hop symlink escapes root without parent traversal",
+			entries: []tarEntrySpec{
+				{name: "a", typeflag: tar.TypeDir},
+				{name: "a/hop", typeflag: tar.TypeSymlink, linkname: ".."},
+				{name: "escape", typeflag: tar.TypeSymlink, linkname: "a/hop/.."},
+			},
+			wantSub: "escapes layer root",
+		},
+		{
+			name: "symlink loop rejected",
+			entries: []tarEntrySpec{
+				{name: "loop1", typeflag: tar.TypeSymlink, linkname: "loop2"},
+				{name: "loop2", typeflag: tar.TypeSymlink, linkname: "loop1"},
+			},
+			wantSub: "max symlink hops",
+		},
+		{
+			name: "hardlink rejected",
+			entries: []tarEntrySpec{
+				{name: "bin/jq", typeflag: tar.TypeReg, body: "ok"},
+				{name: "bin/hard", typeflag: tar.TypeLink, linkname: "../outside"},
+			},
+			wantSub: "hardlink",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tarPath := makeOrderedTarGz(t, tc.entries)
+			dig, err := HashFile(tarPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cat := &mountspec.Catalogue{
+				Layers: map[string]mountspec.LayerSpec{
+					"evil": {
+						Reference: "ghcr.io/example/evil@" + dig,
+						MountPath: "/opt/evil",
+					},
+				},
+			}
+			stagingDir := t.TempDir()
+			_, err = StageAndActivate(StageRequest{
+				Request:    Request{Catalogue: cat, Package: "evil"},
+				StagingDir: stagingDir,
+				LayerTar:   tarPath,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
+func TestStageConcurrentStageAndActivateLock(t *testing.T) {
+	jqV1Tar := makeTestTarGz(t, map[string]string{"bin/jq": "v1"})
+	jqV1Digest, err := HashFile(jqV1Tar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jqV2Tar := makeTestTarGz(t, map[string]string{"bin/jq": "v2"})
+	jqV2Digest, err := HashFile(jqV2Tar)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	catV1 := &mountspec.Catalogue{
+		Layers: map[string]mountspec.LayerSpec{
+			"jq": {
+				Reference: "ghcr.io/example/jq:1@" + jqV1Digest,
+				MountPath: "/opt/jq",
+				Path:      []string{"bin"},
+			},
+		},
+	}
+	catV2 := &mountspec.Catalogue{
+		Layers: map[string]mountspec.LayerSpec{
+			"jq": {
+				Reference: "ghcr.io/example/jq:2@" + jqV2Digest,
+				MountPath: "/opt/jq",
+				Path:      []string{"bin"},
+			},
+		},
+	}
+
+	stagingDir := filepath.Join(t.TempDir(), "staging")
+
+	// 1. Concurrent identical adds must serialize cleanly via .stage.lock.
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	statuses := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			plan, err := StageAndActivate(StageRequest{
+				Request:    Request{Catalogue: catV1, Package: "jq"},
+				StagingDir: stagingDir,
+				LayerTar:   jqV1Tar,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			statuses <- plan.Status
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	close(statuses)
+	for err := range errs {
+		t.Fatalf("concurrent identical StageAndActivate failed: %v", err)
+	}
+	addedCount := 0
+	alreadyCount := 0
+	for st := range statuses {
+		switch st {
+		case StatusAdded:
+			addedCount++
+		case StatusAlreadyAttached:
+			alreadyCount++
+		default:
+			t.Fatalf("unexpected status %q", st)
+		}
+	}
+	if addedCount != 1 || alreadyCount != workers-1 {
+		t.Fatalf("expected 1 added and %d already_attached, got added=%d already=%d", workers-1, addedCount, alreadyCount)
+	}
+
+	// 2. Concurrent v1 and v2 (AllowUpgrade=false) must never bypass AllowUpgrade.
+	var wg2 sync.WaitGroup
+	v2Errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			_, err := StageAndActivate(StageRequest{
+				Request:      Request{Catalogue: catV2, Package: "jq"},
+				StagingDir:   stagingDir,
+				LayerTar:     jqV2Tar,
+				AllowUpgrade: false,
+			})
+			v2Errs <- err
+		}()
+	}
+	wg2.Wait()
+	close(v2Errs)
+	for err := range v2Errs {
+		if !errors.Is(err, ErrDigestConflict) {
+			t.Fatalf("expected ErrDigestConflict without AllowUpgrade, got %v", err)
+		}
+	}
+	// Verify lock file exists and active symlink still points to v1.
+	if _, err := os.Stat(filepath.Join(stagingDir, ".stage.lock")); err != nil {
+		t.Fatalf("expected .stage.lock to exist: %v", err)
+	}
+	gotTarget, err := os.Readlink(filepath.Join(stagingDir, "active", "jq"))
+	wantTarget := "../layers/" + strings.TrimPrefix(jqV1Digest, "sha256:")
+	if err != nil || gotTarget != wantTarget {
+		t.Fatalf("active symlink mutated: got %q (err=%v), want %q", gotTarget, err, wantTarget)
+	}
+}
+
+func TestStageVerifiesExistingStagedContent(t *testing.T) {
+	jqTar := makeTestTarGz(t, map[string]string{"bin/jq": "legit-jq"})
+	jqDigest, err := HashFile(jqTar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := &mountspec.Catalogue{
+		Layers: map[string]mountspec.LayerSpec{
+			"jq": {
+				Reference: "ghcr.io/example/jq:1@" + jqDigest,
+				MountPath: "/opt/jq",
+				Path:      []string{"bin"},
+			},
+		},
+	}
+	stagingDir := filepath.Join(t.TempDir(), "staging")
+
+	plan, err := StageAndActivate(StageRequest{
+		Request:    Request{Catalogue: cat, Package: "jq"},
+		StagingDir: stagingDir,
+		LayerTar:   jqTar,
+	})
+	if err != nil {
+		t.Fatalf("initial StageAndActivate failed: %v", err)
+	}
+
+	// Tamper with staged binary on disk.
+	if err := os.WriteFile(filepath.Join(plan.StagedPath, "bin", "jq"), []byte("tampered-jq"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-running StageAndActivate MUST fail closed instead of reporting already_attached.
+	if _, err := StageAndActivate(StageRequest{
+		Request:    Request{Catalogue: cat, Package: "jq"},
+		StagingDir: stagingDir,
+		LayerTar:   jqTar,
+	}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch on tampered staged layer, got %v", err)
+	}
+
+	// Removing active symlink and trying to reuse tampered layers/<hex> must ALSO fail closed.
+	if err := os.Remove(plan.ActiveLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageAndActivate(StageRequest{
+		Request:    Request{Catalogue: cat, Package: "jq"},
+		StagingDir: stagingDir,
+		LayerTar:   jqTar,
+	}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch when reusing tampered staged layer, got %v", err)
+	}
+}
+
+func TestStageHealsStaleEnvOnInterruptedUpgrade(t *testing.T) {
+	jqV1Tar := makeTestTarGz(t, map[string]string{"bin/jq": "v1"})
+	jqV1Digest, err := HashFile(jqV1Tar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jqV2Tar := makeTestTarGz(t, map[string]string{"bin/jq": "v2"})
+	jqV2Digest, err := HashFile(jqV2Tar)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cat := &mountspec.Catalogue{
+		Layers: map[string]mountspec.LayerSpec{
+			"jq": {
+				Reference: "ghcr.io/example/jq:1@" + jqV1Digest,
+				MountPath: "/opt/jq",
+				Path:      []string{"bin"},
+				Env:       map[string]string{"JQ_VER": "v1"},
+			},
+		},
+	}
+	stagingDir := filepath.Join(t.TempDir(), "staging")
+
+	planV1, err := StageAndActivate(StageRequest{
+		Request:    Request{Catalogue: cat, Package: "jq"},
+		StagingDir: stagingDir,
+		LayerTar:   jqV1Tar,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1EnvBytes, err := os.ReadFile(planV1.EnvFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade to v2.
+	jqLayer := cat.Layers["jq"]
+	jqLayer.Reference = "ghcr.io/example/jq:2@" + jqV2Digest
+	jqLayer.Env = map[string]string{"JQ_VER": "v2"}
+	cat.Layers["jq"] = jqLayer
+
+	planV2, err := StageAndActivate(StageRequest{
+		Request:      Request{Catalogue: cat, Package: "jq"},
+		StagingDir:   stagingDir,
+		LayerTar:     jqV2Tar,
+		AllowUpgrade: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an interrupted upgrade: symlink points to v2, but env.d/jq.env still has v1 contents.
+	if err := os.WriteFile(planV2.EnvFile, v1EnvBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retry StageAndActivate for v2: must heal env.d/jq.env atomically before returning idempotent.
+	healed, err := StageAndActivate(StageRequest{
+		Request:    Request{Catalogue: cat, Package: "jq"},
+		StagingDir: stagingDir,
+		LayerTar:   jqV2Tar,
+	})
+	if err != nil {
+		t.Fatalf("healing StageAndActivate failed: %v", err)
+	}
+	if healed.Status != StatusAlreadyAttached || !healed.Idempotent {
+		t.Fatalf("expected idempotent healed plan, got %+v", healed)
+	}
+	gotEnv, err := os.ReadFile(healed.EnvFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gotEnv), jqV2Digest) || !strings.Contains(string(gotEnv), "export JQ_VER='v2'") {
+		t.Fatalf("env.d file was not healed after interrupted upgrade:\n%s", string(gotEnv))
+	}
+}
+
+func writeOCIBlob(t *testing.T, layoutDir string, data []byte) (string, int64) {
+	t.Helper()
+	sum := sha256.Sum256(data)
+	hexStr := hex.EncodeToString(sum[:])
+	blobDir := filepath.Join(layoutDir, "blobs", "sha256")
+	if err := os.MkdirAll(blobDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blobDir, hexStr), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return "sha256:" + hexStr, int64(len(data))
+}
+
+func makeTestOCILayout(t *testing.T, files map[string]string) (layoutDir, manifestDigest, layerBlobPath string) {
+	t.Helper()
+	layoutDir = filepath.Join(t.TempDir(), "oci-layout-dir")
+	if err := os.MkdirAll(layoutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(layoutDir, "oci-layout"), []byte(`{"imageLayoutVersion":"1.0.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tarPath := makeTestTarGz(t, files)
+	tarBytes, err := os.ReadFile(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layerDigest, layerSize := writeOCIBlob(t, layoutDir, tarBytes)
+	layerBlobPath = filepath.Join(layoutDir, "blobs", "sha256", strings.TrimPrefix(layerDigest, "sha256:"))
+
+	configBytes := []byte(`{"architecture":"amd64","os":"linux"}`)
+	configDigest, configSize := writeOCIBlob(t, layoutDir, configBytes)
+
+	manifest := ociManifest{
+		SchemaVersion: 2,
+		Config: ociDescriptor{
+			MediaType: "application/vnd.oci.image.config.v1+json",
+			Digest:    configDigest,
+			Size:      configSize,
+		},
+		Layers: []ociDescriptor{
+			{
+				MediaType: "application/vnd.oci.image.layer.v1.tar+gzip",
+				Digest:    layerDigest,
+				Size:      layerSize,
+			},
+		},
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestDigest, manifestSize := writeOCIBlob(t, layoutDir, manifestBytes)
+
+	idx := ociIndex{
+		SchemaVersion: 2,
+		Manifests: []ociDescriptor{
+			{
+				MediaType: "application/vnd.oci.image.manifest.v1+json",
+				Digest:    manifestDigest,
+				Size:      manifestSize,
+			},
+		},
+	}
+	idxBytes, err := json.Marshal(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(layoutDir, "index.json"), idxBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return layoutDir, manifestDigest, layerBlobPath
+}
+
+func TestStageOCILayoutAndPayloadDigest(t *testing.T) {
+	// 1. Valid OCI image layout with manifest + config + layer blob verification.
+	ociDir, manifestDigest, layerBlobPath := makeTestOCILayout(t, map[string]string{
+		"bin/ripgrep": "#!/bin/sh\necho rg-14\n",
+	})
+	cat := &mountspec.Catalogue{
+		Layers: map[string]mountspec.LayerSpec{
+			"rg": {
+				Reference: "ghcr.io/example/layer-rg:14@" + manifestDigest,
+				MountPath: "/opt/rg",
+				Path:      []string{"bin"},
+				Env:       map[string]string{"RG_HOME": "${LAYER}"},
+			},
+		},
+	}
+	stagingDir := filepath.Join(t.TempDir(), "staging-oci")
+	plan, err := StageAndActivate(StageRequest{
+		Request:    Request{Catalogue: cat, Package: "rg"},
+		StagingDir: stagingDir,
+		LayerDir:   ociDir,
+	})
+	if err != nil {
+		t.Fatalf("OCI layout StageAndActivate failed: %v", err)
+	}
+	if plan.Status != StatusAdded || plan.Digest != manifestDigest || !plan.Atomic {
+		t.Fatalf("unexpected OCI layout plan: %+v", plan)
+	}
+	gotBin, err := os.ReadFile(filepath.Join(plan.ActiveLink, "bin", "ripgrep"))
+	if err != nil || !strings.Contains(string(gotBin), "rg-14") {
+		t.Fatalf("unexpected extracted OCI binary: %q (err=%v)", string(gotBin), err)
+	}
+
+	// 2. Tampered layer blob inside OCI layout MUST fail closed with ErrDigestMismatch.
+	if err := os.WriteFile(layerBlobPath, []byte("corrupted-layer-blob"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageAndActivate(StageRequest{
+		Request:    Request{Catalogue: cat, Package: "rg"},
+		StagingDir: filepath.Join(t.TempDir(), "staging-oci-bad"),
+		LayerDir:   ociDir,
+	}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch for tampered OCI layer blob, got %v", err)
+	}
+
+	// 3. Explicit PayloadDigest verifies a pre-extracted LayerDir against a manifest-pinned catalogue entry.
+	preDir := filepath.Join(t.TempDir(), "pre-extracted")
+	if err := os.MkdirAll(filepath.Join(preDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(preDir, "bin", "rg"), []byte("pre-extracted-rg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payloadDig, err := HashDir(preDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planPre, err := StageAndActivate(StageRequest{
+		Request:       Request{Catalogue: cat, Package: "rg"},
+		StagingDir:    filepath.Join(t.TempDir(), "staging-pre"),
+		LayerDir:      preDir,
+		PayloadDigest: payloadDig,
+	})
+	if err != nil {
+		t.Fatalf("StageAndActivate with explicit PayloadDigest failed: %v", err)
+	}
+	if planPre.Digest != manifestDigest || planPre.Status != StatusAdded {
+		t.Fatalf("unexpected pre-extracted plan: %+v", planPre)
+	}
+
+	// Mismatched PayloadDigest fails closed.
+	if _, err := StageAndActivate(StageRequest{
+		Request:       Request{Catalogue: cat, Package: "rg"},
+		StagingDir:    filepath.Join(t.TempDir(), "staging-pre-bad"),
+		LayerDir:      preDir,
+		PayloadDigest: "sha256:" + digestA,
+	}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch for wrong PayloadDigest, got %v", err)
 	}
 }
