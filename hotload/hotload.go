@@ -1,5 +1,6 @@
 // Package hotload implements deterministic, fail-closed mid-turn package
-// resolution and atomic hot-load planning for read-only OCI toolset layers.
+// resolution, planning, and atomic POSIX staging/activation for read-only OCI
+// toolset layers.
 package hotload
 
 import (
@@ -15,11 +16,14 @@ import (
 )
 
 const (
-	// StatusAdded indicates the package was resolved and planned for attachment.
+	// StatusAdded indicates the package was resolved and planned or staged for attachment.
 	StatusAdded = "added"
 
-	// StatusAlreadyAttached indicates the package is already attached to the session.
+	// StatusAlreadyAttached indicates the package is already attached at the exact pinned digest.
 	StatusAlreadyAttached = "already_attached"
+
+	// StatusUpgraded indicates an already-attached package was atomically upgraded to a new digest.
+	StatusUpgraded = "upgraded"
 )
 
 var (
@@ -29,6 +33,9 @@ var (
 	// ErrDigestMismatch is returned when a reference is unpinned or a digest check fails.
 	ErrDigestMismatch = errors.New("digest mismatch")
 
+	// ErrDigestConflict is returned when an already-attached layer has a missing or conflicting digest.
+	ErrDigestConflict = errors.New("digest conflict")
+
 	// ErrMountCollision is returned when a package mount path overlaps an existing or protected mount.
 	ErrMountCollision = errors.New("mount collision")
 
@@ -37,6 +44,24 @@ var (
 
 	sha256DigestRe = regexp.MustCompile(`^sha256:([0-9a-f]{64})$`)
 	refDigestRe    = regexp.MustCompile(`@(sha256:[0-9a-f]{64})$`)
+
+	hotloadProtectedMounts = []string{
+		"/bin",
+		"/sbin",
+		"/usr",
+		"/lib",
+		"/lib64",
+		"/root",
+		"/home",
+		"/var/lib/kubelet",
+	}
+
+	hotloadReservedEnv = []string{
+		"BASH_ENV",
+		"ENV",
+		"HOME",
+		"NODE_OPTIONS",
+	}
 )
 
 // DigestVerifier verifies that the resolved OCI reference matches the given pinned digest.
@@ -53,9 +78,13 @@ type Request struct {
 	// Toolset is the base toolset spec. When ToolsetName is set and Toolset has no
 	// Layers/BasePath/ImageVolumes/ImagePaths/CachePath/Env/Defaults, it is loaded from Catalogue.
 	Toolset mountspec.ToolsetSpec
-	// AttachedLayers lists layer names already attached during this session
-	// (in addition to Toolset.Layers).
+	// AttachedLayers lists layer names (or "name@sha256:<64 hex>") already attached during
+	// this session (in addition to Toolset.Layers).
 	AttachedLayers []string
+	// AttachedDigests maps already-attached layer names (base or session extra) to their
+	// currently mounted sha256:<64 hex> digests. Required to prove idempotency when a
+	// requested package is already attached.
+	AttachedDigests map[string]string
 	// Package is the catalogue layer name requested via `add <pkg>`.
 	Package string
 	// ExpectedDigest is an optional caller-pinned digest (sha256:<64 lowercase hex>).
@@ -66,15 +95,16 @@ type Request struct {
 	VerifyDigest DigestVerifier
 }
 
-// Plan is the immutable, atomic hot-load plan produced by Resolve.
-// Applying a Plan adds a new read-only OCI layer and appends PATH/env deltas
-// without mutating or disrupting already-mounted layers or active processes.
+// Plan is the immutable hot-load plan or staging result produced by Resolve or StageAndActivate.
+// Atomic is true and DisruptsExisting is false only when backed by real atomic POSIX staging
+// via StageAndActivate.
 type Plan struct {
 	Package          string                     `json:"package"`
 	Status           string                     `json:"status"`
 	Idempotent       bool                       `json:"idempotent"`
 	Reference        string                     `json:"reference"`
 	Digest           string                     `json:"digest"`
+	PreviousDigest   string                     `json:"previousDigest,omitempty"`
 	MountPath        string                     `json:"mountPath"`
 	Volume           *mountspec.VolumeSpec      `json:"volume,omitempty"`
 	VolumeMount      *mountspec.VolumeMountSpec `json:"volumeMount,omitempty"`
@@ -85,6 +115,9 @@ type Plan struct {
 	AlreadyAttached  []string                   `json:"alreadyAttached,omitempty"`
 	ActiveLayers     []string                   `json:"activeLayers,omitempty"`
 	AgentLayers      string                     `json:"agentLayers,omitempty"`
+	StagedPath       string                     `json:"stagedPath,omitempty"`
+	ActiveLink       string                     `json:"activeLink,omitempty"`
+	EnvFile          string                     `json:"envFile,omitempty"`
 	Atomic           bool                       `json:"atomic"`
 	DisruptsExisting bool                       `json:"disruptsExisting"`
 }
@@ -120,20 +153,51 @@ func isZeroToolset(ts mountspec.ToolsetSpec) bool {
 		ts.GPU == ""
 }
 
-func dedupePreserveOrder(names []string) []string {
-	seen := make(map[string]struct{}, len(names))
-	out := make([]string, 0, len(names))
-	for _, n := range names {
+func parseAttachedEntries(raw []string, digests map[string]string) ([]string, map[string]string, error) {
+	mergedDigests := make(map[string]string, len(digests)+len(raw))
+	for name, d := range digests {
+		n := strings.TrimSpace(name)
 		if n == "" {
-			continue
+			return nil, nil, fmt.Errorf("%w: attached digest entry has empty layer name", ErrDigestConflict)
 		}
-		if _, dup := seen[n]; dup {
-			continue
+		if err := validateDigestFormat(d); err != nil {
+			return nil, nil, fmt.Errorf("attached layer %q: %w", n, err)
 		}
-		seen[n] = struct{}{}
-		out = append(out, n)
+		mergedDigests[n] = d
 	}
-	return out
+
+	seen := make(map[string]struct{}, len(raw))
+	names := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		name := trimmed
+		var entryDigest string
+		if idx := strings.IndexByte(trimmed, '@'); idx >= 0 {
+			name = trimmed[:idx]
+			entryDigest = trimmed[idx+1:]
+			if name == "" {
+				return nil, nil, fmt.Errorf("%w: malformed attached layer entry %q", ErrDigestConflict, entry)
+			}
+			if err := validateDigestFormat(entryDigest); err != nil {
+				return nil, nil, fmt.Errorf("attached layer %q: %w", name, err)
+			}
+		}
+		if entryDigest != "" {
+			if prev, ok := mergedDigests[name]; ok && prev != entryDigest {
+				return nil, nil, fmt.Errorf("%w: conflicting attached digests for %q (%s vs %s)", ErrDigestConflict, name, prev, entryDigest)
+			}
+			mergedDigests[name] = entryDigest
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names, mergedDigests, nil
 }
 
 func layerPrefixOrDefault(cat *mountspec.Catalogue) string {
@@ -144,14 +208,33 @@ func layerPrefixOrDefault(cat *mountspec.Catalogue) string {
 }
 
 func reservedEnvSet(cat *mountspec.Catalogue) map[string]struct{} {
-	set := make(map[string]struct{}, len(mountspec.BuiltInReservedEnv)+len(cat.ReservedEnv))
+	set := make(map[string]struct{}, len(mountspec.BuiltInReservedEnv)+len(hotloadReservedEnv)+len(cat.ReservedEnv))
 	for _, k := range mountspec.BuiltInReservedEnv {
+		set[k] = struct{}{}
+	}
+	for _, k := range hotloadReservedEnv {
 		set[k] = struct{}{}
 	}
 	for _, k := range cat.ReservedEnv {
 		set[k] = struct{}{}
 	}
 	return set
+}
+
+func isReservedEnv(key string, reserved map[string]struct{}) bool {
+	if _, ok := reserved[key]; ok {
+		return true
+	}
+	for pattern := range reserved {
+		if strings.HasSuffix(pattern, "*") && strings.HasPrefix(key, strings.TrimSuffix(pattern, "*")) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsafeShellChars(s string) bool {
+	return strings.ContainsAny(s, "$`;|&'\"\\(){} \t\r\n")
 }
 
 func pathsOverlap(a, b string) bool {
@@ -197,8 +280,10 @@ func verifyDigestIntegrity(ref, pinned, expected, observed string, verifier Dige
 	return nil
 }
 
-// Resolve validates the request and computes an atomic, non-disruptive hot-load
-// plan for adding req.Package mid-turn.
+// Resolve validates the request and computes a hot-load plan for adding req.Package.
+// Plan-only resolution does not perform POSIX staging, so Atomic is false and
+// DisruptsExisting is true when adding a new layer. Use StageAndActivate for
+// atomic, non-disruptive mid-turn POSIX staging.
 func Resolve(req Request) (*Plan, error) {
 	if req.Catalogue == nil {
 		return nil, errors.New("catalogue must not be nil")
@@ -233,13 +318,18 @@ func Resolve(req Request) (*Plan, error) {
 		return nil, fmt.Errorf("package %q: %w", pkg, err)
 	}
 
+	parsedAttached, attachedDigests, err := parseAttachedEntries(req.AttachedLayers, req.AttachedDigests)
+	if err != nil {
+		return nil, err
+	}
+
 	// Build ordered snapshot of already-attached layers (base toolset layers + session extras).
-	currentExtra := make([]string, 0, len(req.AttachedLayers))
+	currentExtra := make([]string, 0, len(parsedAttached))
 	baseSet := make(map[string]struct{}, len(ts.Layers))
 	for _, name := range ts.Layers {
 		baseSet[name] = struct{}{}
 	}
-	for _, name := range dedupePreserveOrder(req.AttachedLayers) {
+	for _, name := range parsedAttached {
 		if _, inBase := baseSet[name]; !inBase {
 			currentExtra = append(currentExtra, name)
 		}
@@ -252,8 +342,15 @@ func Resolve(req Request) (*Plan, error) {
 		return nil, fmt.Errorf("current session state invalid: %w", err)
 	}
 
-	// Idempotent path: package is already attached.
+	// Idempotent path: package is already attached; verify mounted digest fail-closed.
 	if slices.Contains(alreadyAttached, pkg) {
+		mountedDigest, hasDigest := attachedDigests[pkg]
+		if !hasDigest || mountedDigest == "" {
+			return nil, fmt.Errorf("%w: package %q is already attached without a verified mounted digest", ErrDigestConflict, pkg)
+		}
+		if mountedDigest != digest {
+			return nil, fmt.Errorf("%w: package %q is attached at %s but catalogue pins %s", ErrDigestConflict, pkg, mountedDigest, digest)
+		}
 		return &Plan{
 			Package:          pkg,
 			Status:           StatusAlreadyAttached,
@@ -265,12 +362,12 @@ func Resolve(req Request) (*Plan, error) {
 			AlreadyAttached:  alreadyAttached,
 			ActiveLayers:     slices.Clone(alreadyAttached),
 			AgentLayers:      beforeRes.AgentLayers,
-			Atomic:           true,
+			Atomic:           false,
 			DisruptsExisting: false,
 		}, nil
 	}
 
-	// Check explicit mount path collisions with clear sentinel error.
+	// Check explicit mount path collisions and shell safety with clear sentinel error.
 	if err := checkMountCollisions(req.Catalogue, ts, alreadyAttached, pkg, layer.MountPath); err != nil {
 		return nil, err
 	}
@@ -336,15 +433,23 @@ func Resolve(req Request) (*Plan, error) {
 		AlreadyAttached:  alreadyAttached,
 		ActiveLayers:     activeLayers,
 		AgentLayers:      afterRes.AgentLayers,
-		Atomic:           true,
-		DisruptsExisting: false,
+		Atomic:           false,
+		DisruptsExisting: true,
 	}, nil
 }
 
 func checkMountCollisions(cat *mountspec.Catalogue, ts mountspec.ToolsetSpec, attached []string, pkg, mountPath string) error {
+	if hasUnsafeShellChars(mountPath) {
+		return fmt.Errorf("%w: package %q mountPath %q contains unsafe shell characters", ErrMountCollision, pkg, mountPath)
+	}
 	for _, pm := range mountspec.BuiltInProtectedMounts {
 		if pathsOverlap(mountPath, pm) {
 			return fmt.Errorf("%w: package %q mountPath %q overlaps protected system mount %q", ErrMountCollision, pkg, mountPath, pm)
+		}
+	}
+	for _, pm := range hotloadProtectedMounts {
+		if pathsOverlap(mountPath, pm) {
+			return fmt.Errorf("%w: package %q mountPath %q overlaps protected system path %q", ErrMountCollision, pkg, mountPath, pm)
 		}
 	}
 	for _, fm := range cat.FixedMounts {
@@ -405,7 +510,7 @@ func checkEnvCollisions(cat *mountspec.Catalogue, ts mountspec.ToolsetSpec, atta
 		existingOwner[k] = "toolset env"
 	}
 	for _, k := range sortedKeys(layer.Env) {
-		if _, isReserved := reserved[k]; isReserved {
+		if isReservedEnv(k, reserved) {
 			return fmt.Errorf("%w: package %q env key %q is reserved", ErrEnvCollision, pkg, k)
 		}
 		if owner, clash := existingOwner[k]; clash {
