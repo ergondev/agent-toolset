@@ -1,6 +1,8 @@
 package warmpool
 
 import (
+	"errors"
+	"math"
 	"testing"
 	"time"
 )
@@ -101,24 +103,24 @@ func TestPlannerCooldownAndHysteresis(t *testing.T) {
 	p, err := NewPlanner(Config{
 		Window:          10 * time.Minute,
 		MinTotal:        2,
-		MaxTotal:        4,
+		MaxTotal:        20,
 		Cooldown:        5 * time.Minute,
 		HysteresisRatio: 0.25,
 	}, map[string]int{
-		"a": 2,
-		"b": 2,
+		"a": 10,
+		"b": 10,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Small fluctuation (55% vs 45% -> diff 0.05 < 0.25) should be held by hysteresis.
-	_ = p.RecordWeight("a", 55, base)
-	_ = p.RecordWeight("b", 45, base)
+	// Small fluctuation (11 vs 9 -> 10% change < 25% hysteresis) must be held.
+	_ = p.RecordWeight("a", 11, base)
+	_ = p.RecordWeight("b", 9, base)
 	pNoise := p.Plan(base)
 	for _, act := range pNoise.Actions {
-		if act.Action != ActionHold {
-			t.Fatalf("expected hysteresis hold for %s, got %+v", act.Toolset, act)
+		if act.Action != ActionHold || act.Reason != "hysteresis_hold" {
+			t.Fatalf("expected hysteresis_hold for %s, got %+v", act.Toolset, act)
 		}
 	}
 
@@ -129,7 +131,9 @@ func TestPlannerCooldownAndHysteresis(t *testing.T) {
 	if len(pShift.ScalingUp) == 0 || len(pShift.Draining) == 0 {
 		t.Fatalf("expected shift actions, got scalingUp=%v draining=%v", pShift.ScalingUp, pShift.Draining)
 	}
-	p.Apply(pShift)
+	if err := p.Apply(pShift); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
 
 	// Immediately flipping demand back within cooldown must be blocked.
 	t2 := t1.Add(2 * time.Minute)
@@ -149,5 +153,277 @@ func TestPlannerCooldownAndHysteresis(t *testing.T) {
 	pAfter := p.Plan(t3)
 	if len(pAfter.ScalingUp) == 0 || len(pAfter.Draining) == 0 {
 		t.Fatalf("expected shift after cooldown expiry, got %+v", pAfter.Actions)
+	}
+}
+
+func TestPlannerHysteresisProportionalAndSingleToolset(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+
+	// Equal-demand 10x growth must scale up even though demand shares stay 50/50.
+	p, err := NewPlanner(Config{
+		Window:          time.Hour,
+		MinTotal:        2,
+		MaxTotal:        20,
+		HysteresisRatio: 0.25,
+	}, map[string]int{"a": 1, "b": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.RecordWeight("a", 10, t0)
+	_ = p.RecordWeight("b", 10, t0)
+	plan := p.Plan(t0)
+	if plan.TotalTarget != 20 {
+		t.Fatalf("expected equal-demand 10x growth to scale to 20, got %d (%+v)", plan.TotalTarget, plan.Actions)
+	}
+
+	// Single toolset must scale up even though share is always 100%.
+	pSingle, err := NewPlanner(Config{
+		Window:          time.Hour,
+		MinTotal:        1,
+		MaxTotal:        20,
+		HysteresisRatio: 0.01,
+	}, map[string]int{"a": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pSingle.RecordWeight("a", 1000, t0)
+	planSingle := pSingle.Plan(t0)
+	if planSingle.TotalTarget != 20 {
+		t.Fatalf("expected single toolset to scale to 20, got %d (%+v)", planSingle.TotalTarget, planSingle.Actions)
+	}
+}
+
+func TestPlannerPerToolsetBoundsEnforcedAfterHolds(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	cfg := Config{
+		Window:          time.Hour,
+		MinTotal:        0,
+		MaxTotal:        20,
+		HysteresisRatio: 0.25,
+		ToolsetBounds: map[string]ToolsetBounds{
+			"a": {Min: 0, Max: 3},
+			"b": {Min: 2, Max: 0},
+		},
+	}
+	p, err := NewPlanner(cfg, map[string]int{"a": 8, "b": 1, "c": 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.RecordWeight("a", 10, t0)
+	_ = p.RecordWeight("c", 10, t0)
+	plan := p.Plan(t0)
+	actA, _ := actionByToolset(plan, "a")
+	actB, _ := actionByToolset(plan, "b")
+	if actA.Target > 3 {
+		t.Fatalf("a exceeded Max=3 after hysteresis hold: %+v", actA)
+	}
+	if actB.Target < 2 {
+		t.Fatalf("b fell below Min=2 after hysteresis hold: %+v", actB)
+	}
+
+	// Same check with MinDelta=3.
+	cfg.HysteresisRatio = 0
+	cfg.MinDelta = 3
+	p2, err := NewPlanner(cfg, map[string]int{"a": 5, "b": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p2.RecordWeight("a", 3, t0)
+	plan2 := p2.Plan(t0)
+	actA2, _ := actionByToolset(plan2, "a")
+	actB2, _ := actionByToolset(plan2, "b")
+	if actA2.Target > 3 {
+		t.Fatalf("a exceeded Max=3 under MinDelta=3: %+v", actA2)
+	}
+	if actB2.Target < 2 {
+		t.Fatalf("b fell below Min=2 under MinDelta=3: %+v", actB2)
+	}
+}
+
+func TestPlannerMaxTotalTrimPreservesCooldown(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	cfg := Config{
+		Window:   time.Minute,
+		MinTotal: 0,
+		MaxTotal: 6,
+		Cooldown: time.Hour,
+	}
+	p, err := NewPlanner(cfg, map[string]int{"a": 0, "b": 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.RecordWeight("a", 3, t0)
+	_ = p.RecordWeight("b", 3, t0)
+	s0 := p.Plan(t0)
+	if err := p.Apply(s0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5m later, a is in 1h cooldown at 3 pods; c demands 6 pods.
+	// Enforcing MaxTotal=6 must trim c's new scale-up before touching cooldown-protected a.
+	t1 := t0.Add(5 * time.Minute)
+	_ = p.RecordWeight("c", 6, t1)
+	s1 := p.Plan(t1)
+	if s1.TotalTarget > 6 {
+		t.Fatalf("TotalTarget exceeded MaxTotal=6: %d", s1.TotalTarget)
+	}
+	actA, _ := actionByToolset(s1, "a")
+	actC, _ := actionByToolset(s1, "c")
+	if actA.Target != 3 || !actA.CooldownActive {
+		t.Fatalf("cooldown-protected toolset a was trimmed prematurely: %+v", actA)
+	}
+	if actC.Target != 3 {
+		t.Fatalf("expected new scale-up c to be trimmed to 3, got %+v", actC)
+	}
+}
+
+func TestPlannerZeroDemandOnlyAllocatedUpToMinTotal(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	p, err := NewPlanner(Config{
+		Window:   time.Hour,
+		MinTotal: 0,
+		MaxTotal: 10,
+		ToolsetBounds: map[string]ToolsetBounds{
+			"hot":  {Min: 0, Max: 1},
+			"cold": {},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.RecordWeight("hot", 100, t0)
+	plan := p.Plan(t0)
+	actHot, _ := actionByToolset(plan, "hot")
+	actCold, _ := actionByToolset(plan, "cold")
+	if actHot.Target != 1 {
+		t.Fatalf("expected hot target=1, got %+v", actHot)
+	}
+	if actCold.Target != 0 {
+		t.Fatalf("zero-demand cold toolset must not receive spare capacity above MinTotal=0, got %+v", actCold)
+	}
+
+	// With MinTotal=3, cold should receive only the 2 pods needed to satisfy MinTotal (not 9).
+	pMin, err := NewPlanner(Config{
+		Window:   time.Hour,
+		MinTotal: 3,
+		MaxTotal: 10,
+		ToolsetBounds: map[string]ToolsetBounds{
+			"hot":  {Min: 0, Max: 1},
+			"cold": {},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pMin.RecordWeight("hot", 100, t0)
+	planMin := pMin.Plan(t0)
+	actColdMin, _ := actionByToolset(planMin, "cold")
+	if planMin.TotalTarget != 3 || actColdMin.Target != 2 {
+		t.Fatalf("expected cold=2 to satisfy MinTotal=3, got total=%d cold=%+v", planMin.TotalTarget, actColdMin)
+	}
+}
+
+func TestPlannerWeightOverflowSafe(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	p, err := NewPlanner(Config{
+		Window:   time.Hour,
+		MinTotal: 4,
+		MaxTotal: 10,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.RecordWeight("a", math.MaxInt, t0)
+	_ = p.RecordWeight("a", math.MaxInt, t0)
+	_ = p.RecordWeight("b", 10, t0)
+	plan := p.Plan(t0)
+	if plan.TotalTarget < 4 || plan.TotalTarget > 10 {
+		t.Fatalf("overflow produced out-of-bounds TotalTarget=%d", plan.TotalTarget)
+	}
+	for _, act := range plan.Actions {
+		if act.Target < 0 || act.Demand < 0 {
+			t.Fatalf("overflow produced negative target/demand: %+v", act)
+		}
+	}
+	actA, _ := actionByToolset(plan, "a")
+	if actA.Target != 10 {
+		t.Fatalf("expected dominant saturated toolset a to get 10, got %+v", actA)
+	}
+}
+
+func TestPlannerStalePlanApplyRejected(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	p, err := NewPlanner(Config{
+		Window:   time.Minute,
+		MinTotal: 0,
+		MaxTotal: 10,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.RecordWeight("a", 2, t0)
+	s1 := p.Plan(t0)
+	_ = p.RecordWeight("a", 6, t0)
+	s2 := p.Plan(t0.Add(time.Second))
+
+	if err := p.Apply(s2); err != nil {
+		t.Fatalf("applying newer plan s2 failed: %v", err)
+	}
+	if err := p.Apply(s1); !errors.Is(err, ErrStalePlan) {
+		t.Fatalf("expected ErrStalePlan when applying older plan s1, got %v", err)
+	}
+	if err := p.Apply(s2); !errors.Is(err, ErrStalePlan) {
+		t.Fatalf("expected ErrStalePlan when re-applying s2, got %v", err)
+	}
+	if err := p.Apply(ShiftPlan{}); !errors.Is(err, ErrStalePlan) {
+		t.Fatalf("expected ErrStalePlan for zero-generation plan, got %v", err)
+	}
+	if cur := p.Current(); cur["a"] != s2.TotalTarget {
+		t.Fatalf("stale apply mutated state: got %v want a=%d", cur, s2.TotalTarget)
+	}
+}
+
+func TestPlannerConfigValidationEdgeCases(t *testing.T) {
+	badConfigs := []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "NaN hysteresis ratio",
+			cfg:  Config{Window: time.Second, HysteresisRatio: math.NaN()},
+		},
+		{
+			name: "+Inf hysteresis ratio",
+			cfg:  Config{Window: time.Second, HysteresisRatio: math.Inf(1)},
+		},
+		{
+			name: "-Inf hysteresis ratio",
+			cfg:  Config{Window: time.Second, HysteresisRatio: math.Inf(-1)},
+		},
+		{
+			name: "negative Max bound",
+			cfg: Config{
+				Window:        time.Second,
+				MaxTotal:      3,
+				ToolsetBounds: map[string]ToolsetBounds{"a": {Min: 0, Max: -1}},
+			},
+		},
+		{
+			name: "unreachable MinTotal",
+			cfg: Config{
+				Window:        time.Second,
+				MinTotal:      5,
+				MaxTotal:      9,
+				ToolsetBounds: map[string]ToolsetBounds{"a": {Min: 0, Max: 1}},
+			},
+		},
+	}
+
+	for _, tc := range badConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
 	}
 }

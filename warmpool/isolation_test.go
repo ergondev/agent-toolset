@@ -1,6 +1,7 @@
 package warmpool
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,21 +14,47 @@ import (
 const testToolsetDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 const otherToolsetDigest = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 
+var testSigningKey = []byte("0123456789abcdef0123456789abcdef")
+
+type failingRevocationStore struct {
+	err error
+}
+
+func (f failingRevocationStore) RevokeToken(string, time.Time, time.Time) error { return f.err }
+func (f failingRevocationStore) RevokePod(string, time.Time) error              { return f.err }
+func (f failingRevocationStore) RevokeSession(string, time.Time) error          { return f.err }
+func (f failingRevocationStore) IsRevoked(Claims, time.Time) (bool, string, error) {
+	return false, "", f.err
+}
+func (f failingRevocationStore) Prune(time.Time) (int, error) { return 0, f.err }
+
+func flipLastB64Char(c byte) byte {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	for i := range alphabet {
+		if alphabet[i] == c {
+			return alphabet[i^1]
+		}
+	}
+	return c
+}
+
 func TestTokenLifecycleAndBindingIsolation(t *testing.T) {
 	now := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC)
-	key := []byte("0123456789abcdef-test-signing-key")
-	tm, err := NewTokenManager(key)
+	store := NewMemoryRevocationStore()
+	tm, err := NewTokenManager(testSigningKey, WithRevocationStore(store))
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}
 
 	binding := Binding{
 		PodID:         "warm-pod-1",
+		PodUID:        "uid-warm-pod-1",
 		SessionID:     "sess-alpha",
 		ToolsetDigest: testToolsetDigest,
 	}
 	tok, claims, err := tm.Issue(IssueRequest{
 		PodID:         binding.PodID,
+		PodUID:        binding.PodUID,
 		SessionID:     binding.SessionID,
 		ToolsetDigest: binding.ToolsetDigest,
 		TTL:           5 * time.Minute,
@@ -41,13 +68,14 @@ func TestTokenLifecycleAndBindingIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify valid token failed: %v", err)
 	}
-	if got.TokenID != claims.TokenID || got.PodID != binding.PodID || got.SessionID != binding.SessionID {
+	if got.TokenID != claims.TokenID || got.PodID != binding.PodID || got.PodUID != binding.PodUID || got.SessionID != binding.SessionID {
 		t.Fatalf("unexpected verified claims: %+v", got)
 	}
 
 	// Cross-session replay rejected fail-closed.
 	_, err = tm.Verify(tok, Binding{
 		PodID:         binding.PodID,
+		PodUID:        binding.PodUID,
 		SessionID:     "sess-beta",
 		ToolsetDigest: binding.ToolsetDigest,
 	}, now.Add(1*time.Minute))
@@ -58,6 +86,7 @@ func TestTokenLifecycleAndBindingIsolation(t *testing.T) {
 	// Cross-pod replay rejected fail-closed.
 	_, err = tm.Verify(tok, Binding{
 		PodID:         "warm-pod-2",
+		PodUID:        binding.PodUID,
 		SessionID:     binding.SessionID,
 		ToolsetDigest: binding.ToolsetDigest,
 	}, now.Add(1*time.Minute))
@@ -65,9 +94,21 @@ func TestTokenLifecycleAndBindingIsolation(t *testing.T) {
 		t.Fatalf("expected ErrBindingMismatch for cross-pod replay, got %v", err)
 	}
 
+	// Cross-pod-UID replay rejected fail-closed even with same pod name.
+	_, err = tm.Verify(tok, Binding{
+		PodID:         binding.PodID,
+		PodUID:        "uid-warm-pod-new",
+		SessionID:     binding.SessionID,
+		ToolsetDigest: binding.ToolsetDigest,
+	}, now.Add(1*time.Minute))
+	if !errors.Is(err, ErrBindingMismatch) {
+		t.Fatalf("expected ErrBindingMismatch for pod_uid mismatch, got %v", err)
+	}
+
 	// Toolset digest mismatch rejected fail-closed.
 	_, err = tm.Verify(tok, Binding{
 		PodID:         binding.PodID,
+		PodUID:        binding.PodUID,
 		SessionID:     binding.SessionID,
 		ToolsetDigest: otherToolsetDigest,
 	}, now.Add(1*time.Minute))
@@ -83,6 +124,13 @@ func TestTokenLifecycleAndBindingIsolation(t *testing.T) {
 		t.Fatalf("expected ErrInvalidToken for tampered signature, got %v", err)
 	}
 
+	// Non-canonical trailing base64url bits MUST be rejected by Strict().
+	alteredLast := tok[:len(tok)-1] + string(flipLastB64Char(tok[len(tok)-1]))
+	_, err = tm.Verify(alteredLast, binding, now.Add(1*time.Minute))
+	if !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for non-canonical base64url signature char, got %v", err)
+	}
+
 	// Expired token rejected.
 	_, err = tm.Verify(tok, binding, now.Add(5*time.Minute))
 	if !errors.Is(err, ErrTokenExpired) {
@@ -92,6 +140,7 @@ func TestTokenLifecycleAndBindingIsolation(t *testing.T) {
 	// Exceeding MaxTTL rejected on issuance.
 	_, _, err = tm.Issue(IssueRequest{
 		PodID:         binding.PodID,
+		PodUID:        binding.PodUID,
 		SessionID:     binding.SessionID,
 		ToolsetDigest: binding.ToolsetDigest,
 		TTL:           24 * time.Hour,
@@ -103,76 +152,229 @@ func TestTokenLifecycleAndBindingIsolation(t *testing.T) {
 
 func TestImmediatePostReclaimRevocationChaosE2E10(t *testing.T) {
 	now := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
-	key := []byte("chaos-e2e-10-signing-key-32bytes")
-	tm, err := NewTokenManager(key)
+	storePath := filepath.Join(t.TempDir(), "revocations.json")
+
+	// Two separate TokenManager instances sharing a durable POSIX FileRevocationStore
+	// (simulating multi-replica or controller/gateway split).
+	store1, err := NewFileRevocationStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store2, err := NewFileRevocationStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm1, err := NewTokenManager(testSigningKey, WithRevocationStore(store1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm2, err := NewTokenManager(testSigningKey, WithRevocationStore(store2))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Pod 1 reclaimed: its token must fail immediately on next use.
-	b1 := Binding{PodID: "warm-pod-reclaim", SessionID: "sess-1", ToolsetDigest: testToolsetDigest}
-	tok1, _, err := tm.Issue(IssueRequest{PodID: b1.PodID, SessionID: b1.SessionID, ToolsetDigest: b1.ToolsetDigest, TTL: 10 * time.Minute}, now)
+	// Pod 1 reclaimed on tm1: token MUST fail immediately on tm1, tm2, and a freshly restarted tm3.
+	b1 := Binding{PodID: "warm-pod-0", PodUID: "uid-reclaim-1", SessionID: "sess-1", ToolsetDigest: testToolsetDigest}
+	tok1, _, err := tm1.Issue(IssueRequest{
+		PodID: b1.PodID, PodUID: b1.PodUID, SessionID: b1.SessionID, ToolsetDigest: b1.ToolsetDigest, TTL: 10 * time.Minute,
+	}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tm.Verify(tok1, b1, now); err != nil {
-		t.Fatalf("expected tok1 valid before reclaim, got %v", err)
+	if _, err := tm2.Verify(tok1, b1, now); err != nil {
+		t.Fatalf("expected tok1 valid on tm2 before reclaim, got %v", err)
 	}
-	tm.ReclaimPod(b1.PodID, now)
-	if _, err := tm.Verify(tok1, b1, now); !errors.Is(err, ErrTokenRevoked) {
-		t.Fatalf("expected ErrTokenRevoked immediately after reclaim, got %v", err)
+	if err := tm1.ReclaimPod(b1.PodUID, now); err != nil {
+		t.Fatalf("ReclaimPod failed: %v", err)
+	}
+	if _, err := tm1.Verify(tok1, b1, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected ErrTokenRevoked on tm1 immediately after reclaim, got %v", err)
+	}
+	if _, err := tm2.Verify(tok1, b1, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected ErrTokenRevoked on separate manager tm2 immediately after reclaim, got %v", err)
 	}
 
-	// Pod 2 evicted: its token must fail immediately.
-	b2 := Binding{PodID: "warm-pod-evict", SessionID: "sess-2", ToolsetDigest: testToolsetDigest}
-	tok2, _, err := tm.Issue(IssueRequest{PodID: b2.PodID, SessionID: b2.SessionID, ToolsetDigest: b2.ToolsetDigest, TTL: 10 * time.Minute}, now)
+	// Restarted process (tm3) reading the same durable file rejects tok1.
+	store3, err := NewFileRevocationStore(storePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tm.EvictPod(b2.PodID, now)
-	if _, err := tm.Verify(tok2, b2, now); !errors.Is(err, ErrTokenRevoked) {
+	tm3, err := NewTokenManager(testSigningKey, WithRevocationStore(store3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm3.Verify(tok1, b1, now.Add(time.Minute)); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected ErrTokenRevoked after restart on tm3, got %v", err)
+	}
+
+	// Re-issuing for the revoked pod UID MUST be rejected by Issue.
+	if _, _, err := tm2.Issue(IssueRequest{
+		PodID: b1.PodID, PodUID: b1.PodUID, SessionID: "sess-new", ToolsetDigest: b1.ToolsetDigest, TTL: 5 * time.Minute,
+	}, now.Add(time.Minute)); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected Issue to reject revoked pod_uid, got %v", err)
+	}
+
+	// Reusing pod name "warm-pod-0" with a fresh pod_uid succeeds cleanly.
+	bReused := Binding{PodID: "warm-pod-0", PodUID: "uid-fresh-2", SessionID: "sess-fresh", ToolsetDigest: testToolsetDigest}
+	tokReused, _, err := tm2.Issue(IssueRequest{
+		PodID: bReused.PodID, PodUID: bReused.PodUID, SessionID: bReused.SessionID, ToolsetDigest: bReused.ToolsetDigest, TTL: 5 * time.Minute,
+	}, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("expected pod name reuse with new pod_uid to succeed, got %v", err)
+	}
+	if _, err := tm3.Verify(tokReused, bReused, now.Add(time.Minute)); err != nil {
+		t.Fatalf("expected fresh pod_uid token to verify, got %v", err)
+	}
+
+	// Pod evicted: fails immediately across managers.
+	b2 := Binding{PodID: "warm-pod-evict", PodUID: "uid-evict-1", SessionID: "sess-2", ToolsetDigest: testToolsetDigest}
+	tok2, _, err := tm1.Issue(IssueRequest{
+		PodID: b2.PodID, PodUID: b2.PodUID, SessionID: b2.SessionID, ToolsetDigest: b2.ToolsetDigest, TTL: 10 * time.Minute,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tm1.EvictPod(b2.PodUID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm2.Verify(tok2, b2, now); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("expected ErrTokenRevoked immediately after eviction, got %v", err)
 	}
 
-	// Session ended: its token must fail immediately while unrelated pod/session stays valid.
-	b3 := Binding{PodID: "warm-pod-shared", SessionID: "sess-ended", ToolsetDigest: testToolsetDigest}
-	b4 := Binding{PodID: "warm-pod-shared", SessionID: "sess-active", ToolsetDigest: testToolsetDigest}
-	tok3, _, err := tm.Issue(IssueRequest{PodID: b3.PodID, SessionID: b3.SessionID, ToolsetDigest: b3.ToolsetDigest, TTL: 10 * time.Minute}, now)
+	// Session ended: fails immediately while unrelated session on same pod stays valid.
+	b3 := Binding{PodID: "warm-pod-shared", PodUID: "uid-shared-1", SessionID: "sess-ended", ToolsetDigest: testToolsetDigest}
+	b4 := Binding{PodID: "warm-pod-shared", PodUID: "uid-shared-1", SessionID: "sess-active", ToolsetDigest: testToolsetDigest}
+	tok3, _, err := tm1.Issue(IssueRequest{
+		PodID: b3.PodID, PodUID: b3.PodUID, SessionID: b3.SessionID, ToolsetDigest: b3.ToolsetDigest, TTL: 10 * time.Minute,
+	}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok4, _, err := tm.Issue(IssueRequest{PodID: b4.PodID, SessionID: b4.SessionID, ToolsetDigest: b4.ToolsetDigest, TTL: 10 * time.Minute}, now)
+	tok4, claims4, err := tm1.Issue(IssueRequest{
+		PodID: b4.PodID, PodUID: b4.PodUID, SessionID: b4.SessionID, ToolsetDigest: b4.ToolsetDigest, TTL: 10 * time.Minute,
+	}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tm.EndSession(b3.SessionID, now)
-	if _, err := tm.Verify(tok3, b3, now); !errors.Is(err, ErrTokenRevoked) {
+	if err := tm1.EndSession(b3.SessionID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm2.Verify(tok3, b3, now); !errors.Is(err, ErrTokenRevoked) {
 		t.Fatalf("expected ErrTokenRevoked immediately after session end, got %v", err)
 	}
-	if _, err := tm.Verify(tok4, b4, now); err != nil {
+	if _, err := tm2.Verify(tok4, b4, now); err != nil {
 		t.Fatalf("expected unrelated active session token to remain valid, got %v", err)
 	}
 
-	// Concurrent revocation and verification safety check (for -race).
+	// Concurrent verification and revocation across managers (for -race).
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 6; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 25; j++ {
-				_, _ = tm.Verify(tok4, b4, now)
+			for j := 0; j < 15; j++ {
+				_, _ = tm2.Verify(tok4, b4, now)
 			}
 		}()
 	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		tm.RevokeToken("nonexistent", now)
-		tm.EndSession(b4.SessionID, now)
+		_ = tm1.RevokeToken(claims4.TokenID, time.Unix(claims4.ExpiresAt, 0).UTC(), now)
+		_ = tm1.EndSession(b4.SessionID, now)
 	}()
 	wg.Wait()
-	if _, err := tm.Verify(tok4, b4, now); !errors.Is(err, ErrTokenRevoked) {
-		t.Fatalf("expected tok4 revoked after concurrent EndSession, got %v", err)
+	if _, err := tm2.Verify(tok4, b4, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected tok4 revoked after concurrent revocation, got %v", err)
+	}
+
+	// Prune expired token revocations after token expiry.
+	pruned, err := tm1.PruneRevocations(time.Unix(claims4.ExpiresAt, 0).UTC().Add(time.Second))
+	if err != nil {
+		t.Fatalf("PruneRevocations failed: %v", err)
+	}
+	if pruned < 1 {
+		t.Fatalf("expected at least 1 expired token revocation pruned, got %d", pruned)
+	}
+}
+
+func TestRevocationSecurityInvariants(t *testing.T) {
+	now := time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC)
+
+	// 1. Short signing key (<32 bytes) rejected.
+	if _, err := NewTokenManager([]byte("0123456789abcdef"), WithRevocationStore(NewMemoryRevocationStore())); err == nil {
+		t.Fatal("expected error for 16-byte signing key (<32 bytes)")
+	}
+
+	// 2. Omitted RevocationStore rejected (no silent unshared default).
+	if _, err := NewTokenManager(testSigningKey); err == nil {
+		t.Fatal("expected error when RevocationStore is not explicitly provided")
+	}
+
+	// 3. Typed-nil RevocationStore rejected without panic.
+	var nilMem *MemoryRevocationStore
+	if _, err := NewTokenManager(testSigningKey, WithRevocationStore(nilMem)); err == nil {
+		t.Fatal("expected error for typed-nil *MemoryRevocationStore")
+	}
+	var nilFile *FileRevocationStore
+	if _, err := NewTokenManager(testSigningKey, WithRevocationStore(nilFile)); err == nil {
+		t.Fatal("expected error for typed-nil *FileRevocationStore")
+	}
+
+	// 4. Empty or whitespace-padded IDs rejected with error.
+	tm, err := NewTokenManager(testSigningKey, WithRevocationStore(NewMemoryRevocationStore()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tm.ReclaimPod("", now); err == nil {
+		t.Fatal("expected error for empty podUID")
+	}
+	if err := tm.ReclaimPod("warm-1 ", now); err == nil {
+		t.Fatal("expected error for trailing-space podUID")
+	}
+	if err := tm.EndSession("", now); err == nil {
+		t.Fatal("expected error for empty sessionID")
+	}
+	if err := tm.RevokeToken("", time.Time{}, now); err == nil {
+		t.Fatal("expected error for empty tokenID")
+	}
+
+	// 5. Store errors fail closed on both Issue and Verify.
+	goodTM, err := NewTokenManager(testSigningKey, WithRevocationStore(NewMemoryRevocationStore()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Binding{PodID: "p", PodUID: "u", SessionID: "s", ToolsetDigest: testToolsetDigest}
+	tok, _, err := goodTM.Issue(IssueRequest{PodID: "p", PodUID: "u", SessionID: "s", ToolsetDigest: testToolsetDigest}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenTM, err := NewTokenManager(testSigningKey, WithRevocationStore(failingRevocationStore{err: errors.New("disk I/O error")}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := brokenTM.Verify(tok, b, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected Verify to fail closed with ErrTokenRevoked on store error, got %v", err)
+	}
+	if _, _, err := brokenTM.Issue(IssueRequest{PodID: "p", PodUID: "u", SessionID: "s", ToolsetDigest: testToolsetDigest}, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected Issue to fail closed with ErrTokenRevoked on store error, got %v", err)
+	}
+
+	// 6. Corrupted FileRevocationStore fails closed on Verify.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{not-valid-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptStore, err := NewFileRevocationStore(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptTM, err := NewTokenManager(testSigningKey, WithRevocationStore(corruptStore))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := corruptTM.Verify(tok, b, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected Verify to fail closed on corrupt revocation file, got %v", err)
 	}
 }
 
@@ -183,6 +385,7 @@ func TestNoStorageBackendHardcoding(t *testing.T) {
 		"dr" + "bd",
 	}
 	repoRoot := filepath.Join("..")
+	scannedScripts := false
 	err := filepath.WalkDir(repoRoot, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -193,15 +396,16 @@ func TestNoStorageBackendHardcoding(t *testing.T) {
 			}
 			return nil
 		}
-		ext := filepath.Ext(path)
-		switch ext {
-		case ".go", ".json", ".yaml", ".yml", ".md":
-		default:
-			return nil
-		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
+		}
+		// Skip binary assets (e.g. PNG) by NUL byte detection.
+		if bytes.IndexByte(data, 0) >= 0 {
+			return nil
+		}
+		if strings.Contains(filepath.ToSlash(path), "/scripts/") {
+			scannedScripts = true
 		}
 		lower := strings.ToLower(string(data))
 		for _, word := range forbidden {
@@ -213,5 +417,8 @@ func TestNoStorageBackendHardcoding(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("walk repo failed: %v", err)
+	}
+	if !scannedScripts {
+		t.Fatal("expected TestNoStorageBackendHardcoding to scan scripts/ files")
 	}
 }

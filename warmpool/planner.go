@@ -24,6 +24,10 @@ const (
 	ActionDrainAndReclaim = "drain_and_reclaim"
 )
 
+// ErrStalePlan is returned by Planner.Apply when attempting to commit a ShiftPlan
+// with a generation older than or equal to the already-applied generation.
+var ErrStalePlan = errors.New("stale shift plan")
+
 // ToolsetBounds defines optional per-toolset warm-pod limits.
 type ToolsetBounds struct {
 	Min int
@@ -40,8 +44,8 @@ type Config struct {
 	MaxTotal int
 	// Cooldown is the minimum duration between changes for a given toolset.
 	Cooldown time.Duration
-	// HysteresisRatio is the minimum fractional demand difference (0..1) required
-	// to shift capacity away from an existing allocation when demand is non-zero.
+	// HysteresisRatio is the minimum relative pod-count change (0..1) required
+	// to shift capacity away from an existing non-zero allocation.
 	HysteresisRatio float64
 	// MinDelta is the minimum absolute pod count change required before emitting
 	// a shift action (defaults to 1 when <= 0).
@@ -64,21 +68,41 @@ func (c Config) Validate() error {
 	if c.Cooldown < 0 {
 		return errors.New("cooldown must not be negative")
 	}
-	if c.HysteresisRatio < 0 || c.HysteresisRatio > 1 {
-		return fmt.Errorf("hysteresisRatio (%v) must be within [0, 1]", c.HysteresisRatio)
+	if math.IsNaN(c.HysteresisRatio) || math.IsInf(c.HysteresisRatio, 0) || c.HysteresisRatio < 0 || c.HysteresisRatio > 1 {
+		return fmt.Errorf("hysteresisRatio (%v) must be a finite number within [0, 1]", c.HysteresisRatio)
 	}
 	sumMin := 0
+	sumMax := 0
+	allBoundedMax := len(c.ToolsetBounds) > 0
 	for name, b := range c.ToolsetBounds {
 		if b.Min < 0 {
 			return fmt.Errorf("toolset %q min bound must not be negative", name)
 		}
+		if b.Max < 0 {
+			return fmt.Errorf("toolset %q max bound must not be negative", name)
+		}
 		if b.Max > 0 && b.Max < b.Min {
 			return fmt.Errorf("toolset %q max bound (%d) must be >= min bound (%d)", name, b.Max, b.Min)
 		}
+		if b.Min > math.MaxInt-sumMin {
+			return errors.New("sum of toolset min bounds overflows int")
+		}
 		sumMin += b.Min
+		if b.Max == 0 {
+			allBoundedMax = false
+		} else if allBoundedMax {
+			if b.Max > math.MaxInt-sumMax {
+				sumMax = math.MaxInt
+			} else {
+				sumMax += b.Max
+			}
+		}
 	}
 	if sumMin > c.MaxTotal {
 		return fmt.Errorf("sum of toolset min bounds (%d) exceeds maxTotal (%d)", sumMin, c.MaxTotal)
+	}
+	if allBoundedMax && sumMax < c.MinTotal {
+		return fmt.Errorf("unreachable minTotal (%d): sum of toolset max bounds is %d", c.MinTotal, sumMax)
 	}
 	return nil
 }
@@ -104,6 +128,7 @@ type PoolAction struct {
 
 // ShiftPlan is the deterministic output of Planner.Plan.
 type ShiftPlan struct {
+	Generation   uint64       `json:"generation"`
 	Timestamp    time.Time    `json:"timestamp"`
 	WindowStart  time.Time    `json:"windowStart"`
 	WindowEnd    time.Time    `json:"windowEnd"`
@@ -129,6 +154,8 @@ type Planner struct {
 	current      map[string]int
 	lastShiftAt  map[string]time.Time
 	knownToolset map[string]struct{}
+	planSeq      uint64
+	appliedGen   uint64
 }
 
 // NewPlanner constructs a validated warm-pod popularity planner.
@@ -180,6 +207,13 @@ func (p *Planner) RecordWeight(toolset string, weight int, at time.Time) error {
 	return nil
 }
 
+func saturatingAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
 func (p *Planner) pruneLocked(windowStart, windowEnd time.Time) map[string]int {
 	kept := p.events[:0]
 	counts := make(map[string]int)
@@ -189,7 +223,7 @@ func (p *Planner) pruneLocked(windowStart, windowEnd time.Time) map[string]int {
 			continue
 		}
 		if !ev.at.Before(windowStart) {
-			counts[ev.toolset] += ev.weight
+			counts[ev.toolset] = saturatingAddInt(counts[ev.toolset], ev.weight)
 			kept = append(kept, ev)
 		}
 	}
@@ -223,15 +257,17 @@ func (p *Planner) Plan(now time.Time) ShiftPlan {
 
 	totalCurrent := 0
 	totalDemand := 0
+	totalDemandFloat := 0.0
 	for _, name := range toolsets {
 		totalCurrent += p.current[name]
-		totalDemand += demand[name]
+		totalDemand = saturatingAddInt(totalDemand, demand[name])
+		totalDemandFloat += float64(demand[name])
 	}
 
-	rawTargets := p.computeTargets(toolsets, demand, totalDemand)
+	rawTargets := p.computeTargets(toolsets, demand, totalDemand, totalDemandFloat)
 	minDelta := p.cfg.effectiveMinDelta()
 
-	// Apply per-toolset cooldown and hysteresis.
+	// Apply per-toolset cooldown, min-delta, and hysteresis.
 	finalTargets := make(map[string]int, len(toolsets))
 	cooldownActive := make(map[string]bool, len(toolsets))
 	reasons := make(map[string]string, len(toolsets))
@@ -266,12 +302,12 @@ func (p *Planner) Plan(now time.Time) ShiftPlan {
 			continue
 		}
 
-		// Hysteresis check: avoid shifting small fractional differences when
-		// total pool is already populated and demand is non-zero.
-		if p.cfg.HysteresisRatio > 0 && totalCurrent > 0 && totalDemand > 0 {
-			curShare := float64(cur) / float64(totalCurrent)
-			demandShare := float64(demand[name]) / float64(totalDemand)
-			if math.Abs(demandShare-curShare) < p.cfg.HysteresisRatio {
+		// Hysteresis check: compare target pod count against current pod count
+		// so single-toolset and equal-demand scaling proceed normally while small
+		// relative fluctuations are suppressed.
+		if p.cfg.HysteresisRatio > 0 && cur > 0 {
+			relChange := math.Abs(float64(tgt-cur)) / float64(cur)
+			if relChange < p.cfg.HysteresisRatio {
 				finalTargets[name] = cur
 				reasons[name] = "hysteresis_hold"
 				continue
@@ -286,8 +322,9 @@ func (p *Planner) Plan(now time.Time) ShiftPlan {
 		}
 	}
 
-	// Enforce hard [MinTotal, MaxTotal] bounds after cooldown/hysteresis holds.
-	finalTargets = p.enforcePoolBounds(toolsets, demand, finalTargets, reasons)
+	// Enforce hard per-toolset [Min, Max] and pool-wide [MinTotal, MaxTotal] bounds
+	// after cooldown/hysteresis/min-delta holds.
+	finalTargets = p.enforcePoolBounds(toolsets, demand, finalTargets, cooldownActive, reasons)
 
 	actions := make([]PoolAction, 0, len(toolsets))
 	var scalingUp, draining []string
@@ -317,7 +354,9 @@ func (p *Planner) Plan(now time.Time) ShiftPlan {
 		})
 	}
 
+	p.planSeq++
 	return ShiftPlan{
+		Generation:   p.planSeq,
 		Timestamp:    now,
 		WindowStart:  windowStart,
 		WindowEnd:    now,
@@ -330,10 +369,14 @@ func (p *Planner) Plan(now time.Time) ShiftPlan {
 }
 
 // Apply commits a ShiftPlan to the planner's current state and records shift
-// timestamps for cooldown tracking.
-func (p *Planner) Apply(plan ShiftPlan) {
+// timestamps for cooldown tracking. It rejects stale plans whose Generation is
+// less than or equal to the already-applied generation.
+func (p *Planner) Apply(plan ShiftPlan) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if plan.Generation == 0 || plan.Generation <= p.appliedGen {
+		return fmt.Errorf("%w: plan generation %d <= applied generation %d", ErrStalePlan, plan.Generation, p.appliedGen)
+	}
 	for _, act := range plan.Actions {
 		p.knownToolset[act.Toolset] = struct{}{}
 		p.current[act.Toolset] = act.Target
@@ -341,6 +384,8 @@ func (p *Planner) Apply(plan ShiftPlan) {
 			p.lastShiftAt[act.Toolset] = plan.Timestamp
 		}
 	}
+	p.appliedGen = plan.Generation
+	return nil
 }
 
 // Current returns a snapshot of the current warm-pod counts per toolset.
@@ -368,7 +413,7 @@ func (p *Planner) toolsetMax(name string) int {
 	return p.cfg.MaxTotal
 }
 
-func (p *Planner) computeTargets(toolsets []string, demand map[string]int, totalDemand int) map[string]int {
+func (p *Planner) computeTargets(toolsets []string, demand map[string]int, totalDemand int, totalDemandFloat float64) map[string]int {
 	targets := make(map[string]int, len(toolsets))
 	if len(toolsets) == 0 {
 		return targets
@@ -396,7 +441,7 @@ func (p *Planner) computeTargets(toolsets []string, demand map[string]int, total
 
 	remaining := desiredTotal - assigned
 	if totalDemand == 0 {
-		// No demand: hold existing warm pods up to remaining budget, deterministically.
+		// No demand: hold existing warm pods up to MinTotal budget, deterministically.
 		for _, name := range toolsets {
 			if remaining == 0 {
 				break
@@ -445,7 +490,7 @@ func (p *Planner) computeTargets(toolsets []string, demand map[string]int, total
 		if d == 0 {
 			continue
 		}
-		exact := float64(remaining) * float64(d) / float64(totalDemand)
+		exact := float64(remaining) * (float64(d) / totalDemandFloat)
 		floor := int(math.Floor(exact))
 		headroom := p.toolsetMax(name) - targets[name]
 		if floor > headroom {
@@ -481,16 +526,23 @@ func (p *Planner) computeTargets(toolsets []string, demand map[string]int, total
 			break
 		}
 	}
-	// If capped toolsets left unallocated capacity, fill remaining headroom in sorted order.
-	for left > 0 {
+
+	// If capped toolsets left unallocated capacity, allocate to zero-demand
+	// toolsets ONLY up to MinTotal (never up to MaxTotal).
+	totalAssigned := 0
+	for _, name := range toolsets {
+		totalAssigned += targets[name]
+	}
+	needForMinTotal := p.cfg.MinTotal - totalAssigned
+	for needForMinTotal > 0 {
 		progressed := false
 		for _, name := range toolsets {
-			if left == 0 {
+			if needForMinTotal == 0 {
 				break
 			}
 			if targets[name] < p.toolsetMax(name) {
 				targets[name]++
-				left--
+				needForMinTotal--
 				progressed = true
 			}
 		}
@@ -501,13 +553,33 @@ func (p *Planner) computeTargets(toolsets []string, demand map[string]int, total
 	return targets
 }
 
-func (p *Planner) enforcePoolBounds(toolsets []string, demand map[string]int, targets map[string]int, reasons map[string]string) map[string]int {
+func (p *Planner) enforcePoolBounds(
+	toolsets []string,
+	demand map[string]int,
+	targets map[string]int,
+	cooldownActive map[string]bool,
+	reasons map[string]string,
+) map[string]int {
+	// First enforce hard per-toolset [Min, Max] bounds even when holds applied.
 	total := 0
 	for _, name := range toolsets {
+		minB := p.toolsetMin(name)
+		maxB := p.toolsetMax(name)
+		if targets[name] < minB {
+			targets[name] = minB
+			reasons[name] = "toolset_min_bound"
+		} else if targets[name] > maxB {
+			targets[name] = maxB
+			reasons[name] = "toolset_max_bound"
+		}
 		total += targets[name]
 	}
 
-	// Trim excess above MaxTotal from lowest-demand toolsets first (lexicographical tie-break).
+	// Trim excess above MaxTotal in deterministic priority tiers:
+	//   1. New scale-ups (target > current), trimmed down to max(current, min)
+	//   2. Non-cooldown-protected toolsets, trimmed down to min
+	//   3. Cooldown-protected toolsets (last resort), trimmed down to min
+	// Within each tier, trim lowest-demand first with lexicographical tie-break.
 	if total > p.cfg.MaxTotal {
 		order := make([]string, len(toolsets))
 		copy(order, toolsets)
@@ -517,23 +589,46 @@ func (p *Planner) enforcePoolBounds(toolsets []string, demand map[string]int, ta
 			}
 			return order[i] < order[j]
 		})
-		for total > p.cfg.MaxTotal {
-			progressed := false
-			for _, name := range order {
-				if total <= p.cfg.MaxTotal {
+
+		trimTier := func(eligible func(name string) bool, floorFn func(name string) int) {
+			for total > p.cfg.MaxTotal {
+				progressed := false
+				for _, name := range order {
+					if total <= p.cfg.MaxTotal {
+						break
+					}
+					if !eligible(name) {
+						continue
+					}
+					floor := floorFn(name)
+					if targets[name] > floor {
+						targets[name]--
+						total--
+						reasons[name] = "pool_max_reclaim"
+						progressed = true
+					}
+				}
+				if !progressed {
 					break
 				}
-				if targets[name] > p.toolsetMin(name) {
-					targets[name]--
-					total--
-					reasons[name] = "pool_max_reclaim"
-					progressed = true
-				}
-			}
-			if !progressed {
-				break
 			}
 		}
+
+		// Tier 1: trim new scale-ups first before touching existing or cooldown-protected pods.
+		trimTier(
+			func(name string) bool { return targets[name] > p.current[name] },
+			func(name string) int { return max(p.current[name], p.toolsetMin(name)) },
+		)
+		// Tier 2: trim non-cooldown-protected toolsets.
+		trimTier(
+			func(name string) bool { return !cooldownActive[name] },
+			func(name string) int { return p.toolsetMin(name) },
+		)
+		// Tier 3: last resort, trim cooldown-protected toolsets.
+		trimTier(
+			func(name string) bool { return cooldownActive[name] },
+			func(name string) int { return p.toolsetMin(name) },
+		)
 	}
 
 	// Top up below MinTotal on highest-demand toolsets first (lexicographical tie-break).
