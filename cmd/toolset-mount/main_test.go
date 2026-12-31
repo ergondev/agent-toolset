@@ -266,3 +266,44 @@ func TestUpsertCommand(t *testing.T) {
 		t.Fatalf("unexpected custom toolset: %+v", outCat.Toolsets["custom"])
 	}
 }
+
+func TestAddCommand(t *testing.T) {
+	catFile := writeTempCatalogue(t, sampleCatalogue())
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "extra"}, &out, &errBuf); err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	var plan map[string]any
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatalf("parse add output: %v", err)
+	}
+	if plan["status"] != "added" || plan["package"] != "extra" || plan["atomic"] != true || plan["disruptsExisting"] != false {
+		t.Fatalf("unexpected add plan: %+v", plan)
+	}
+
+	// Idempotent re-add when already attached.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "-attached", "extra", "extra"}, &out, &errBuf); err != nil {
+		t.Fatalf("idempotent add failed: %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatalf("parse idempotent add output: %v", err)
+	}
+	if plan["status"] != "already_attached" || plan["idempotent"] != true {
+		t.Fatalf("expected already_attached plan, got %+v", plan)
+	}
+
+	// Digest mismatch rejected fail-closed.
+	out.Reset()
+	errBuf.Reset()
+	wrongDigest := "sha256:" + strings.Repeat("f", 64)
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "-expected-digest", wrongDigest, "extra"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("expected digest mismatch error, got %v", err)
+	}
+
+	// Unknown package rejected.
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "missing"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "unknown package") {
+		t.Fatalf("expected unknown package error, got %v", err)
+	}
+}
