@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="favicon.svg" alt="agent-toolset logo" width="72" height="72">
+  <img src="./banner.png" alt="agent-toolset" width="100%" />
 </p>
 
 # agent-toolset
