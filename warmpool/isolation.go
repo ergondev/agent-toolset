@@ -58,6 +58,7 @@ type Binding struct {
 // Claims represents the authenticated payload of a scoped warm-pod session token.
 type Claims struct {
 	TokenID       string `json:"token_id"`
+	StoreID       string `json:"store_id"`
 	PodID         string `json:"pod_id"`
 	PodUID        string `json:"pod_uid"`
 	SessionID     string `json:"session_id"`
@@ -78,6 +79,7 @@ type IssueRequest struct {
 // RevocationStore is a pluggable registry tracking revoked tokens, pod UIDs, and sessions.
 // Every method returns an error so callers can fail closed on store failures.
 type RevocationStore interface {
+	StoreID() (string, error)
 	RevokeToken(tokenID string, expiresAt, at time.Time) error
 	RevokePod(podUID string, at time.Time) error
 	RevokeSession(sessionID string, at time.Time) error
@@ -120,18 +122,35 @@ func isNilRevocationStore(store RevocationStore) bool {
 // or a shared external RevocationStore.
 type MemoryRevocationStore struct {
 	mu       sync.RWMutex
+	storeID  string
 	tokens   map[string]tokenRevocationEntry
 	pods     map[string]time.Time
 	sessions map[string]time.Time
 }
 
-// NewMemoryRevocationStore creates an empty in-memory revocation registry.
+// NewMemoryRevocationStore creates an empty in-memory revocation registry with a
+// unique cryptographically random store_id.
 func NewMemoryRevocationStore() *MemoryRevocationStore {
+	storeID, err := generateRandomHexID("store id")
+	if err != nil {
+		panic(err)
+	}
 	return &MemoryRevocationStore{
+		storeID:  storeID,
 		tokens:   make(map[string]tokenRevocationEntry),
 		pods:     make(map[string]time.Time),
 		sessions: make(map[string]time.Time),
 	}
+}
+
+// StoreID returns the cryptographically random identifier bound to this revocation store instance.
+func (s *MemoryRevocationStore) StoreID() (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := validateIdentifier("store_id", s.storeID); err != nil {
+		return "", err
+	}
+	return s.storeID, nil
 }
 
 // RevokeToken immediately revokes a single token ID until expiresAt.
@@ -170,10 +189,14 @@ func (s *MemoryRevocationStore) RevokeSession(sessionID string, at time.Time) er
 	return nil
 }
 
-// IsRevoked reports whether the given claims match a revoked token, pod UID, or session.
+// IsRevoked reports whether the given claims match a revoked token, pod UID, or session,
+// or belong to a different revocation store_id.
 func (s *MemoryRevocationStore) IsRevoked(claims Claims, _ time.Time) (bool, string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if claims.StoreID != "" && claims.StoreID != s.storeID {
+		return true, "store_id", nil
+	}
 	if claims.TokenID != "" {
 		if _, ok := s.tokens[claims.TokenID]; ok {
 			return true, "token_id", nil
@@ -209,18 +232,24 @@ func (s *MemoryRevocationStore) Prune(now time.Time) (int, error) {
 
 type fileRevocationState struct {
 	Version  int                             `json:"version"`
+	StoreID  string                          `json:"store_id"`
 	Tokens   map[string]tokenRevocationEntry `json:"tokens,omitempty"`
 	Pods     map[string]time.Time            `json:"pods,omitempty"`
 	Sessions map[string]time.Time            `json:"sessions,omitempty"`
 }
 
-func newEmptyFileRevocationState() fileRevocationState {
+func newEmptyFileRevocationState() (fileRevocationState, error) {
+	storeID, err := generateRandomHexID("store id")
+	if err != nil {
+		return fileRevocationState{}, err
+	}
 	return fileRevocationState{
 		Version:  1,
+		StoreID:  storeID,
 		Tokens:   make(map[string]tokenRevocationEntry),
 		Pods:     make(map[string]time.Time),
 		Sessions: make(map[string]time.Time),
-	}
+	}, nil
 }
 
 // FileRevocationStore is a durable POSIX file-backed RevocationStore using
@@ -254,7 +283,11 @@ func NewFileRevocationStore(path string) (*FileRevocationStore, error) {
 	}
 	if err := store.withFileLock(true, func() error {
 		if _, err := os.Stat(store.path); errors.Is(err, os.ErrNotExist) {
-			return store.writeStateLocked(newEmptyFileRevocationState())
+			st, err := newEmptyFileRevocationState()
+			if err != nil {
+				return err
+			}
+			return store.writeStateLocked(st)
 		} else if err != nil {
 			return fmt.Errorf("stat revocation store %q: %w", store.path, err)
 		}
@@ -307,6 +340,9 @@ func (s *FileRevocationStore) readStateLocked() (fileRevocationState, error) {
 	}
 	if st.Version != 1 {
 		return fileRevocationState{}, fmt.Errorf("revocation store %q has unsupported or missing version %d (expected 1)", s.path, st.Version)
+	}
+	if err := validateIdentifier("store_id", st.StoreID); err != nil {
+		return fileRevocationState{}, fmt.Errorf("revocation store %q missing or invalid store_id: %w", s.path, err)
 	}
 	if st.Tokens == nil {
 		st.Tokens = make(map[string]tokenRevocationEntry)
@@ -389,6 +425,20 @@ func pruneTokensInState(st *fileRevocationState, now time.Time) int {
 	return removed
 }
 
+// StoreID reads the durable state under a shared file lock and returns its store_id.
+func (s *FileRevocationStore) StoreID() (string, error) {
+	var storeID string
+	err := s.withFileLock(false, func() error {
+		st, err := s.readStateLocked()
+		if err != nil {
+			return err
+		}
+		storeID = st.StoreID
+		return nil
+	})
+	return storeID, err
+}
+
 // RevokeToken durably revokes a single token ID until expiresAt.
 func (s *FileRevocationStore) RevokeToken(tokenID string, expiresAt, at time.Time) error {
 	if err := validateIdentifier("token_id", tokenID); err != nil {
@@ -449,6 +499,11 @@ func (s *FileRevocationStore) IsRevoked(claims Claims, _ time.Time) (bool, strin
 		st, err := s.readStateLocked()
 		if err != nil {
 			return err
+		}
+		if claims.StoreID != "" && claims.StoreID != st.StoreID {
+			revoked = true
+			scope = "store_id"
+			return nil
 		}
 		if claims.TokenID != "" {
 			if _, ok := st.Tokens[claims.TokenID]; ok {
@@ -568,12 +623,16 @@ func validateBindingFields(podID, podUID, sessionID, toolsetDigest string) error
 	return nil
 }
 
-func generateTokenID() (string, error) {
+func generateRandomHexID(label string) (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generate token id: %w", err)
+		return "", fmt.Errorf("generate %s: %w", label, err)
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+func generateTokenID() (string, error) {
+	return generateRandomHexID("token id")
 }
 
 func (tm *TokenManager) sign(payloadB64 string) []byte {
@@ -599,7 +658,16 @@ func (tm *TokenManager) Issue(req IssueRequest, now time.Time) (string, Claims, 
 		return "", Claims{}, fmt.Errorf("%w: revocation store unavailable", ErrTokenRevoked)
 	}
 
+	storeID, err := tm.revoked.StoreID()
+	if err != nil {
+		return "", Claims{}, fmt.Errorf("%w: revocation store_id check failed: %v", ErrTokenRevoked, err)
+	}
+	if err := validateIdentifier("store_id", storeID); err != nil {
+		return "", Claims{}, fmt.Errorf("%w: invalid revocation store_id: %v", ErrTokenRevoked, err)
+	}
+
 	probeClaims := Claims{
+		StoreID:       storeID,
 		PodID:         req.PodID,
 		PodUID:        req.PodUID,
 		SessionID:     req.SessionID,
@@ -619,6 +687,7 @@ func (tm *TokenManager) Issue(req IssueRequest, now time.Time) (string, Claims, 
 	}
 	claims := Claims{
 		TokenID:       tokenID,
+		StoreID:       storeID,
 		PodID:         req.PodID,
 		PodUID:        req.PodUID,
 		SessionID:     req.SessionID,
@@ -667,6 +736,9 @@ func (tm *TokenManager) Verify(token string, expected Binding, now time.Time) (C
 	if err := validateIdentifier("token_id", claims.TokenID); err != nil {
 		return Claims{}, fmt.Errorf("%w: %v", ErrInvalidToken, err)
 	}
+	if err := validateIdentifier("store_id", claims.StoreID); err != nil {
+		return Claims{}, fmt.Errorf("%w: %v", ErrInvalidToken, err)
+	}
 	if err := validateBindingFields(claims.PodID, claims.PodUID, claims.SessionID, claims.ToolsetDigest); err != nil {
 		return Claims{}, fmt.Errorf("%w: %v", ErrInvalidToken, err)
 	}
@@ -681,6 +753,16 @@ func (tm *TokenManager) Verify(token string, expected Binding, now time.Time) (C
 
 	if isNilRevocationStore(tm.revoked) {
 		return Claims{}, fmt.Errorf("%w: revocation store unavailable", ErrTokenRevoked)
+	}
+	liveStoreID, err := tm.revoked.StoreID()
+	if err != nil {
+		return Claims{}, fmt.Errorf("%w: revocation store_id check failed: %v", ErrTokenRevoked, err)
+	}
+	if err := validateIdentifier("store_id", liveStoreID); err != nil {
+		return Claims{}, fmt.Errorf("%w: invalid live revocation store_id: %v", ErrTokenRevoked, err)
+	}
+	if claims.StoreID != liveStoreID {
+		return Claims{}, fmt.Errorf("%w: revocation store_id mismatch", ErrTokenRevoked)
 	}
 	revoked, scope, err := tm.revoked.IsRevoked(claims, now)
 	if err != nil {

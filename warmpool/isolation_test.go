@@ -20,6 +20,7 @@ type failingRevocationStore struct {
 	err error
 }
 
+func (f failingRevocationStore) StoreID() (string, error)                       { return "", f.err }
 func (f failingRevocationStore) RevokeToken(string, time.Time, time.Time) error { return f.err }
 func (f failingRevocationStore) RevokePod(string, time.Time) error              { return f.err }
 func (f failingRevocationStore) RevokeSession(string, time.Time) error          { return f.err }
@@ -433,6 +434,14 @@ func TestFileRevocationStoreFailClosedOnMissingOrCorruptState(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "missing store_id",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte(`{"version":1}`+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -477,6 +486,102 @@ func TestFileRevocationStoreFailClosedOnMissingOrCorruptState(t *testing.T) {
 				t.Fatalf("expected Issue to fail closed with ErrTokenRevoked after %s, got %v", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestFileRevocationStoreReopenAfterStateLossRejectsOldTokens(t *testing.T) {
+	now := time.Date(2026, 12, 31, 18, 30, 0, 0, time.UTC)
+	storePath := filepath.Join(t.TempDir(), "revocations.json")
+
+	store1, err := NewFileRevocationStore(storePath)
+	if err != nil {
+		t.Fatalf("NewFileRevocationStore failed: %v", err)
+	}
+	origStoreID, err := store1.StoreID()
+	if err != nil || origStoreID == "" {
+		t.Fatalf("expected non-empty initial store_id, got %q (err=%v)", origStoreID, err)
+	}
+	tm1, err := NewTokenManager(testSigningKey, WithRevocationStore(store1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bActive := Binding{PodID: "warm-active", PodUID: "uid-active", SessionID: "sess-active", ToolsetDigest: testToolsetDigest}
+	tokActive, claimsActive, err := tm1.Issue(IssueRequest{
+		PodID: bActive.PodID, PodUID: bActive.PodUID, SessionID: bActive.SessionID, ToolsetDigest: bActive.ToolsetDigest, TTL: 10 * time.Minute,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimsActive.StoreID != origStoreID {
+		t.Fatalf("expected token claims store_id %q, got %q", origStoreID, claimsActive.StoreID)
+	}
+
+	bRevoked := Binding{PodID: "warm-revoked", PodUID: "uid-revoked", SessionID: "sess-revoked", ToolsetDigest: testToolsetDigest}
+	tokRevoked, _, err := tm1.Issue(IssueRequest{
+		PodID: bRevoked.PodID, PodUID: bRevoked.PodUID, SessionID: bRevoked.SessionID, ToolsetDigest: bRevoked.ToolsetDigest, TTL: 10 * time.Minute,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tm1.ReclaimPod(bRevoked.PodUID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sanity check before state loss.
+	if _, err := tm1.Verify(tokActive, bActive, now); err != nil {
+		t.Fatalf("expected active token valid before state loss, got %v", err)
+	}
+	if _, err := tm1.Verify(tokRevoked, bRevoked, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected revoked token rejected before state loss, got %v", err)
+	}
+
+	// Simulate state file loss followed by process restart reopening NewFileRevocationStore.
+	if err := os.Remove(storePath); err != nil {
+		t.Fatal(err)
+	}
+	store2, err := NewFileRevocationStore(storePath)
+	if err != nil {
+		t.Fatalf("reopen NewFileRevocationStore after state loss failed: %v", err)
+	}
+	newStoreID, err := store2.StoreID()
+	if err != nil || newStoreID == "" {
+		t.Fatalf("expected non-empty new store_id, got %q (err=%v)", newStoreID, err)
+	}
+	if newStoreID == origStoreID {
+		t.Fatalf("expected freshly recreated state file to have a new store_id, got same %q", newStoreID)
+	}
+	tm2, err := NewTokenManager(testSigningKey, WithRevocationStore(store2))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both previously issued AND previously revoked tokens from the lost store MUST be rejected!
+	if _, err := tm2.Verify(tokActive, bActive, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected previously issued token rejected after state loss + reopen, got %v", err)
+	}
+	if _, err := tm2.Verify(tokRevoked, bRevoked, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected previously revoked token rejected after state loss + reopen, got %v", err)
+	}
+	if _, err := tm1.Verify(tokActive, bActive, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected original manager to reject old active token after reopen, got %v", err)
+	}
+	if _, err := tm1.Verify(tokRevoked, bRevoked, now); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected original manager to reject old revoked token after reopen, got %v", err)
+	}
+
+	// Newly issued tokens bound to the recreated store verify cleanly.
+	tokFresh, claimsFresh, err := tm2.Issue(IssueRequest{
+		PodID: bActive.PodID, PodUID: bActive.PodUID, SessionID: bActive.SessionID, ToolsetDigest: bActive.ToolsetDigest, TTL: 10 * time.Minute,
+	}, now)
+	if err != nil {
+		t.Fatalf("Issue on reopened store failed: %v", err)
+	}
+	if claimsFresh.StoreID != newStoreID {
+		t.Fatalf("expected fresh token store_id %q, got %q", newStoreID, claimsFresh.StoreID)
+	}
+	if _, err := tm2.Verify(tokFresh, bActive, now); err != nil {
+		t.Fatalf("Verify fresh token on reopened store failed: %v", err)
 	}
 }
 
