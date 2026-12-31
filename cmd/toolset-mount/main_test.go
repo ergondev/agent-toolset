@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ergondev/agent-toolset/hotload"
 	"github.com/ergondev/agent-toolset/mountspec"
 )
 
@@ -264,5 +265,96 @@ func TestUpsertCommand(t *testing.T) {
 	}
 	if len(outCat.Toolsets["custom"].Layers) != 2 {
 		t.Fatalf("unexpected custom toolset: %+v", outCat.Toolsets["custom"])
+	}
+}
+
+func TestAddCommand(t *testing.T) {
+	catFile := writeTempCatalogue(t, sampleCatalogue())
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "extra"}, &out, &errBuf); err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	var plan map[string]any
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatalf("parse add output: %v", err)
+	}
+	// Plan-only add without -staging-dir must report atomic=false and disruptsExisting=true.
+	if plan["status"] != "added" || plan["package"] != "extra" || plan["atomic"] != false || plan["disruptsExisting"] != true {
+		t.Fatalf("unexpected plan-only add output: %+v", plan)
+	}
+
+	// Idempotent re-add when already attached WITH matching mounted digest.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "-attached", "extra@sha256:" + testDigest, "extra"}, &out, &errBuf); err != nil {
+		t.Fatalf("idempotent add failed: %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatalf("parse idempotent add output: %v", err)
+	}
+	if plan["status"] != "already_attached" || plan["idempotent"] != true {
+		t.Fatalf("expected already_attached plan, got %+v", plan)
+	}
+
+	// Bare attached name without digest fails closed.
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "-attached", "extra", "extra"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "digest conflict") {
+		t.Fatalf("expected digest conflict for bare attached name, got %v", err)
+	}
+
+	// Digest mismatch rejected fail-closed.
+	out.Reset()
+	errBuf.Reset()
+	wrongDigest := "sha256:" + strings.Repeat("f", 64)
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "-expected-digest", wrongDigest, "extra"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("expected digest mismatch error, got %v", err)
+	}
+
+	// Unknown package rejected.
+	if err := run([]string{"add", "-catalogue", catFile, "-toolset", "base", "missing"}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "unknown package") {
+		t.Fatalf("expected unknown package error, got %v", err)
+	}
+
+	// Real POSIX staging via -staging-dir and -layer-dir sets atomic=true, disruptsExisting=false.
+	layerDir := filepath.Join(t.TempDir(), "extra-src")
+	if err := os.MkdirAll(filepath.Join(layerDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(layerDir, "bin", "tool"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirDigest, err := hotload.HashDir(layerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedCat := sampleCatalogue()
+	extraLayer := stagedCat.Layers["extra"]
+	extraLayer.Reference = "ghcr.io/example/layer-extra@" + dirDigest
+	stagedCat.Layers["extra"] = extraLayer
+	stagedCatFile := writeTempCatalogue(t, stagedCat)
+	stagingDir := filepath.Join(t.TempDir(), "staging")
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{
+		"add",
+		"-catalogue", stagedCatFile,
+		"-toolset", "base",
+		"-staging-dir", stagingDir,
+		"-layer-dir", layerDir,
+		"extra",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("staged add failed: %v", err)
+	}
+	plan = nil
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatalf("parse staged add output: %v", err)
+	}
+	if plan["status"] != "added" || plan["atomic"] != true || plan["disruptsExisting"] != false {
+		t.Fatalf("expected atomic non-disruptive staged add, got %+v", plan)
+	}
+	if _, err := os.Stat(filepath.Join(stagingDir, "env.d", "extra.env")); err != nil {
+		t.Fatalf("expected env.d/extra.env to exist: %v", err)
 	}
 }

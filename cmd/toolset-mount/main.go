@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ergondev/agent-toolset/hotload"
 	"github.com/ergondev/agent-toolset/mountspec"
 )
 
@@ -25,7 +26,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: toolset-mount <validate|compose|upsert> [flags]")
+		return errors.New("usage: toolset-mount <validate|compose|upsert|add> [flags]")
 	}
 	switch args[0] {
 	case "validate":
@@ -34,8 +35,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runCompose(args[1:], stdout, stderr)
 	case "upsert":
 		return runUpsert(args[1:], stdout, stderr)
+	case "add":
+		return runAdd(args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected validate, compose, or upsert)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected validate, compose, upsert, or add)", args[0])
 	}
 }
 
@@ -321,4 +324,61 @@ func runUpsert(args []string, stdout, stderr io.Writer) error {
 		"layers":    len(cat.Layers),
 		"toolsets":  len(cat.Toolsets),
 	})
+}
+
+func runAdd(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("add", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	catPath := fs.String("catalogue", "", "path to catalogue JSON file")
+	tsName := fs.String("toolset", "", "toolset name from catalogue")
+	attachedCSV := fs.String("attached", "", "comma-separated attached layers (name@sha256:<64 hex>)")
+	expectedDigest := fs.String("expected-digest", "", "optional expected sha256:<64 hex> digest for the package")
+	observedDigest := fs.String("observed-digest", "", "optional observed sha256:<64 hex> digest for integrity verification")
+	stagingDir := fs.String("staging-dir", "", "optional POSIX staging root for atomic mid-turn staging and activation")
+	layerTar := fs.String("layer-tar", "", "optional path to tar/tar.gz layer archive (requires -staging-dir)")
+	layerDir := fs.String("layer-dir", "", "optional path to layer directory or OCI layout directory (requires -staging-dir)")
+	allowUpgrade := fs.Bool("allow-upgrade", false, "allow atomic digest upgrade when package is already active at a different digest")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: toolset-mount add -catalogue <path> [flags] <pkg>")
+	}
+	cat, err := loadCatalogue(*catPath)
+	if err != nil {
+		return err
+	}
+
+	baseReq := hotload.Request{
+		Catalogue:      cat,
+		ToolsetName:    *tsName,
+		AttachedLayers: splitCSV(*attachedCSV),
+		Package:        fs.Arg(0),
+		ExpectedDigest: *expectedDigest,
+		ObservedDigest: *observedDigest,
+	}
+
+	if *stagingDir != "" {
+		plan, err := hotload.StageAndActivate(hotload.StageRequest{
+			Request:      baseReq,
+			StagingDir:   *stagingDir,
+			LayerTar:     *layerTar,
+			LayerDir:     *layerDir,
+			AllowUpgrade: *allowUpgrade,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, plan)
+	}
+
+	if *layerTar != "" || *layerDir != "" {
+		return errors.New("-layer-tar and -layer-dir require -staging-dir")
+	}
+
+	plan, err := hotload.Resolve(baseReq)
+	if err != nil {
+		return err
+	}
+	return writeJSON(stdout, plan)
 }
