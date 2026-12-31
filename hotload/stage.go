@@ -590,6 +590,10 @@ func StageAndActivate(req StageRequest) (*Plan, error) {
 			if err != nil {
 				return nil, fmt.Errorf("create temp staging dir: %w", err)
 			}
+			if err := os.Chmod(tmpDir, 0o755); err != nil {
+				_ = removeAllWritable(tmpDir)
+				return nil, fmt.Errorf("chmod temp staging dir: %w", err)
+			}
 			verifiedDirTmp = tmpDir
 			if err := copyDirSafe(req.LayerDir, verifiedDirTmp); err != nil {
 				return nil, fmt.Errorf("package %q: %w", pkg, err)
@@ -796,6 +800,10 @@ func ensureLayerStaged(layersDir, layerDest, digest, verifiedTarPath, verifiedDi
 		tmpDir, err = os.MkdirTemp(layersDir, ".stage-"+hexDigest[:12]+"-*")
 		if err != nil {
 			return false, fmt.Errorf("create temp staging dir: %w", err)
+		}
+		if err := os.Chmod(tmpDir, 0o755); err != nil {
+			_ = removeAllWritable(tmpDir)
+			return false, fmt.Errorf("chmod temp staging dir: %w", err)
 		}
 		ownsTmpDir = true
 	}
@@ -1173,12 +1181,125 @@ func pruneDirModes(dirModes map[string]os.FileMode, relPrefix string) {
 	}
 }
 
-func extractTarSafe(tarPath, destDir string, handleWhiteouts bool, dirModes map[string]os.FileMode) error {
+func openTarReader(tarPath string) (*tar.Reader, func(), error) {
 	f, err := os.Open(tarPath)
 	if err != nil {
-		return fmt.Errorf("open layer archive %q: %w", tarPath, err)
+		return nil, nil, fmt.Errorf("open layer archive %q: %w", tarPath, err)
 	}
-	defer f.Close()
+	br := bufio.NewReader(f)
+	var r io.Reader = br
+	var gz *gzip.Reader
+	magic, err := br.Peek(2)
+	if err == nil && len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err = gzip.NewReader(br)
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("open gzip layer archive %q: %w", tarPath, err)
+		}
+		r = gz
+	}
+	cleanup := func() {
+		if gz != nil {
+			_ = gz.Close()
+		}
+		_ = f.Close()
+	}
+	return tar.NewReader(r), cleanup, nil
+}
+
+func extractTarSafe(tarPath, destDir string, handleWhiteouts bool, dirModes map[string]os.FileMode) error {
+	// Pass 1 (OCI spec): apply all whiteouts strictly against lower/parent layer state
+	// BEFORE extracting any normal entries from this layer, regardless of tar entry order.
+	if handleWhiteouts {
+		tr1, close1, err := openTarReader(tarPath)
+		if err != nil {
+			return err
+		}
+		for {
+			hdr, err := tr1.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				close1()
+				return fmt.Errorf("read tar archive %q: %w", tarPath, err)
+			}
+			rel, err := validateSafeRelEntry(hdr.Name)
+			if err != nil {
+				close1()
+				return err
+			}
+			if rel == "" {
+				continue
+			}
+			parentRel := path.Dir(rel)
+			base := path.Base(rel)
+			if !strings.HasPrefix(base, ".wh.") {
+				continue
+			}
+			exists, err := verifyRealDirIfExists(destDir, parentRel)
+			if err != nil {
+				close1()
+				return err
+			}
+			if base == ".wh..wh..opq" {
+				if exists {
+					parentFull := destDir
+					if parentRel != "." {
+						parentFull = filepath.Join(destDir, filepath.FromSlash(parentRel))
+					}
+					entries, err := os.ReadDir(parentFull)
+					if err != nil {
+						close1()
+						return fmt.Errorf("read dir for opaque whiteout %q: %w", rel, err)
+					}
+					for _, e := range entries {
+						childRel := e.Name()
+						if parentRel != "." {
+							childRel = path.Join(parentRel, e.Name())
+						}
+						if err := removeAllWritable(filepath.Join(parentFull, e.Name())); err != nil {
+							close1()
+							return fmt.Errorf("apply opaque whiteout %q: %w", rel, err)
+						}
+						pruneDirModes(dirModes, childRel)
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(base, ".wh..wh.") {
+				// Ignore other OCI/AUFS special metadata markers without writing them.
+				continue
+			}
+			targetName := strings.TrimPrefix(base, ".wh.")
+			if targetName == "" || targetName == "." || targetName == ".." || strings.ContainsAny(targetName, "/\\") {
+				close1()
+				return fmt.Errorf("unsafe archive whiteout path %q", hdr.Name)
+			}
+			whiteoutRel := targetName
+			if parentRel != "." {
+				whiteoutRel = path.Join(parentRel, targetName)
+			}
+			if _, err := validateSafeRelEntry(whiteoutRel); err != nil {
+				close1()
+				return err
+			}
+			if exists {
+				targetFull := filepath.Join(destDir, filepath.FromSlash(whiteoutRel))
+				if _, lerr := os.Lstat(targetFull); lerr == nil {
+					if err := removeAllWritable(targetFull); err != nil {
+						close1()
+						return fmt.Errorf("apply whiteout %q: %w", rel, err)
+					}
+					pruneDirModes(dirModes, whiteoutRel)
+				} else if !errors.Is(lerr, os.ErrNotExist) {
+					close1()
+					return fmt.Errorf("lstat whiteout target %q: %w", targetFull, lerr)
+				}
+			}
+		}
+		close1()
+	}
 
 	root, err := os.OpenRoot(destDir)
 	if err != nil {
@@ -1186,28 +1307,13 @@ func extractTarSafe(tarPath, destDir string, handleWhiteouts bool, dirModes map[
 	}
 	defer root.Close()
 
-	br := bufio.NewReader(f)
-	var r io.Reader = br
-	magic, err := br.Peek(2)
-	if err == nil && len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-		gz, err := gzip.NewReader(br)
-		if err != nil {
-			return fmt.Errorf("open gzip layer archive %q: %w", tarPath, err)
-		}
-		defer gz.Close()
-		r = gz
+	// Pass 2: extract normal entries from the layer.
+	tr, close2, err := openTarReader(tarPath)
+	if err != nil {
+		return err
 	}
+	defer close2()
 
-	currentLayerPaths := make(map[string]bool)
-	markCurrentLayer := func(rel string) {
-		cur := rel
-		for cur != "" && cur != "." {
-			currentLayerPaths[cur] = true
-			cur = path.Dir(cur)
-		}
-	}
-
-	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -1227,62 +1333,7 @@ func extractTarSafe(tarPath, destDir string, handleWhiteouts bool, dirModes map[
 		base := path.Base(rel)
 
 		if handleWhiteouts && strings.HasPrefix(base, ".wh.") {
-			exists, err := verifyRealDirIfExists(destDir, parentRel)
-			if err != nil {
-				return err
-			}
-			if base == ".wh..wh..opq" {
-				if exists {
-					parentFull := destDir
-					if parentRel != "." {
-						parentFull = filepath.Join(destDir, filepath.FromSlash(parentRel))
-					}
-					entries, err := os.ReadDir(parentFull)
-					if err != nil {
-						return fmt.Errorf("read dir for opaque whiteout %q: %w", rel, err)
-					}
-					for _, e := range entries {
-						childRel := e.Name()
-						if parentRel != "." {
-							childRel = path.Join(parentRel, e.Name())
-						}
-						if currentLayerPaths[childRel] {
-							continue
-						}
-						if err := removeAllWritable(filepath.Join(parentFull, e.Name())); err != nil {
-							return fmt.Errorf("apply opaque whiteout %q: %w", rel, err)
-						}
-						pruneDirModes(dirModes, childRel)
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(base, ".wh..wh.") {
-				// Ignore other OCI/AUFS special metadata markers without writing them.
-				continue
-			}
-			targetName := strings.TrimPrefix(base, ".wh.")
-			if targetName == "" || targetName == "." || targetName == ".." || strings.ContainsAny(targetName, "/\\") {
-				return fmt.Errorf("unsafe archive whiteout path %q", hdr.Name)
-			}
-			whiteoutRel := targetName
-			if parentRel != "." {
-				whiteoutRel = path.Join(parentRel, targetName)
-			}
-			if _, err := validateSafeRelEntry(whiteoutRel); err != nil {
-				return err
-			}
-			if exists {
-				targetFull := filepath.Join(destDir, filepath.FromSlash(whiteoutRel))
-				if _, lerr := os.Lstat(targetFull); lerr == nil {
-					if err := removeAllWritable(targetFull); err != nil {
-						return fmt.Errorf("apply whiteout %q: %w", rel, err)
-					}
-					pruneDirModes(dirModes, whiteoutRel)
-				} else if !errors.Is(lerr, os.ErrNotExist) {
-					return fmt.Errorf("lstat whiteout target %q: %w", targetFull, lerr)
-				}
-			}
+			// Whiteout markers were already applied in Pass 1 and are never written to disk.
 			continue
 		}
 
@@ -1297,16 +1348,21 @@ func extractTarSafe(tarPath, destDir string, handleWhiteouts bool, dirModes map[
 			if dirModes != nil {
 				dirModes[rel] = safeMode
 			}
-			markCurrentLayer(rel)
 		case tar.TypeReg, tar.TypeRegA:
 			if err := ensureRealDirs(destDir, parentRel, 0o755); err != nil {
 				return err
 			}
 			if fi, lerr := os.Lstat(targetPath); lerr == nil {
 				if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-					return fmt.Errorf("unsafe archive path %q: target exists as non-regular entry", rel)
-				}
-				if fi.Mode().Perm()&0o200 == 0 {
+					if handleWhiteouts && fi.Mode()&os.ModeSymlink != 0 {
+						// Valid OCI cross-layer replacement: remove lower-layer symlink before writing file.
+						if err := os.Remove(targetPath); err != nil {
+							return fmt.Errorf("replace symlink %q with file: %w", targetPath, err)
+						}
+					} else {
+						return fmt.Errorf("unsafe archive path %q: target exists as non-regular entry", rel)
+					}
+				} else if fi.Mode().Perm()&0o200 == 0 {
 					if err := os.Chmod(targetPath, 0o600); err != nil {
 						return fmt.Errorf("chmod existing %q: %w", targetPath, err)
 					}
@@ -1333,7 +1389,6 @@ func extractTarSafe(tarPath, destDir string, handleWhiteouts bool, dirModes map[
 			if err := out.Close(); err != nil {
 				return fmt.Errorf("close %q: %w", targetPath, err)
 			}
-			markCurrentLayer(rel)
 		case tar.TypeSymlink:
 			if err := validateContainedSymlink(rel, hdr.Linkname); err != nil {
 				return err
@@ -1342,14 +1397,21 @@ func extractTarSafe(tarPath, destDir string, handleWhiteouts bool, dirModes map[
 				return err
 			}
 			if _, lerr := os.Lstat(targetPath); lerr == nil {
-				return fmt.Errorf("unsafe archive path %q: symlink target path already exists", rel)
+				if handleWhiteouts {
+					// Valid OCI cross-layer replacement: remove existing entry before creating symlink.
+					if err := removeAllWritable(targetPath); err != nil {
+						return fmt.Errorf("replace existing entry %q with symlink: %w", targetPath, err)
+					}
+					pruneDirModes(dirModes, rel)
+				} else {
+					return fmt.Errorf("unsafe archive path %q: symlink target path already exists", rel)
+				}
 			} else if !errors.Is(lerr, os.ErrNotExist) {
 				return fmt.Errorf("lstat %q: %w", targetPath, lerr)
 			}
 			if err := os.Symlink(hdr.Linkname, targetPath); err != nil {
 				return fmt.Errorf("symlink %q: %w", targetPath, err)
 			}
-			markCurrentLayer(rel)
 		case tar.TypeLink:
 			return fmt.Errorf("unsafe tar hardlink entry %q -> %q is rejected", hdr.Name, hdr.Linkname)
 		default:

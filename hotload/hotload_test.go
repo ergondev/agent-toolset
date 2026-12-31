@@ -1359,3 +1359,79 @@ func TestStageMultiLayerOCIWhiteouts(t *testing.T) {
 		t.Fatalf("expected symlink traversal error for whiteout, got %v", err)
 	}
 }
+
+func TestStageMultiLayerOCIWhiteoutsMarkerLastAndCrossLayerReplacement(t *testing.T) {
+	// Reproduces H1-a (marker-last opaque whiteout with nested lower file),
+	// H1-b (marker-last file whiteout must only affect lower layer, not current layer),
+	// M1 (layer root mode 0755), and M2 (cross-layer file<->symlink replacement).
+	ociDir, manifestDigest, _, _ := makeMultiLayerOCILayout(t, [][]tarEntrySpec{
+		{
+			{name: "a", typeflag: tar.TypeDir, mode: 0o755},
+			{name: "a/b", typeflag: tar.TypeDir, mode: 0o755},
+			{name: "a/b/old", typeflag: tar.TypeReg, mode: 0o644, body: "lower-old\n"},
+			{name: "a/x", typeflag: tar.TypeReg, mode: 0o644, body: "lower-x\n"},
+			{name: "bin", typeflag: tar.TypeDir, mode: 0o755},
+			{name: "bin/keep", typeflag: tar.TypeReg, mode: 0o755, body: "keep\n"},
+			{name: "bin/sym-to-file", typeflag: tar.TypeSymlink, linkname: "keep"},
+			{name: "bin/file-to-sym", typeflag: tar.TypeReg, mode: 0o644, body: "old-file\n"},
+		},
+		{
+			// Normal entries BEFORE whiteout markers (marker-last order).
+			{name: "a/b/new", typeflag: tar.TypeReg, mode: 0o644, body: "upper-new\n"},
+			{name: "a/.wh..wh..opq", typeflag: tar.TypeReg, mode: 0o644, body: ""},
+			{name: "a/x", typeflag: tar.TypeReg, mode: 0o644, body: "upper-x\n"},
+			{name: "a/.wh.x", typeflag: tar.TypeReg, mode: 0o644, body: ""},
+			// Cross-layer replacements (M2).
+			{name: "bin/sym-to-file", typeflag: tar.TypeReg, mode: 0o755, body: "replaced-with-file\n"},
+			{name: "bin/file-to-sym", typeflag: tar.TypeSymlink, linkname: "keep"},
+		},
+	})
+
+	cat := &mountspec.Catalogue{
+		Layers: map[string]mountspec.LayerSpec{
+			"oci-order": {
+				Reference: "ghcr.io/example/oci-order:1@" + manifestDigest,
+				MountPath: "/opt/oci-order",
+			},
+		},
+	}
+
+	plan, err := StageAndActivate(StageRequest{
+		Request:    Request{Catalogue: cat, Package: "oci-order"},
+		StagingDir: filepath.Join(t.TempDir(), "staging-order"),
+		LayerDir:   ociDir,
+	})
+	if err != nil {
+		t.Fatalf("StageAndActivate marker-last OCI failed: %v", err)
+	}
+
+	// M1: layer root must be 0755 (not 0700).
+	rootInfo, err := os.Lstat(plan.StagedPath)
+	if err != nil {
+		t.Fatalf("lstat staged root: %v", err)
+	}
+	if rootInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("expected staged layer root mode 0755, got %04o", rootInfo.Mode().Perm())
+	}
+
+	// H1-a: lower a/b/old MUST be removed, upper a/b/new MUST survive.
+	if _, err := os.Lstat(filepath.Join(plan.StagedPath, "a/b/old")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("H1-a regression: lower a/b/old survived opaque whiteout (err=%v)", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(plan.StagedPath, "a/b/new")); err != nil || string(got) != "upper-new\n" {
+		t.Fatalf("expected upper a/b/new, got %q (err=%v)", string(got), err)
+	}
+
+	// H1-b: upper a/x MUST survive its own layer's marker-last .wh.x.
+	if got, err := os.ReadFile(filepath.Join(plan.StagedPath, "a/x")); err != nil || string(got) != "upper-x\n" {
+		t.Fatalf("H1-b regression: upper a/x missing or wrong content %q (err=%v)", string(got), err)
+	}
+
+	// M2: cross-layer symlink->file and file->symlink replacements succeed.
+	if got, err := os.ReadFile(filepath.Join(plan.StagedPath, "bin/sym-to-file")); err != nil || string(got) != "replaced-with-file\n" {
+		t.Fatalf("M2 symlink->file replacement failed: %q (err=%v)", string(got), err)
+	}
+	if target, err := os.Readlink(filepath.Join(plan.StagedPath, "bin/file-to-sym")); err != nil || target != "keep" {
+		t.Fatalf("M2 file->symlink replacement failed: target=%q (err=%v)", target, err)
+	}
+}
