@@ -378,6 +378,108 @@ func TestRevocationSecurityInvariants(t *testing.T) {
 	}
 }
 
+func TestFileRevocationStoreFailClosedOnMissingOrCorruptState(t *testing.T) {
+	now := time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name    string
+		corrupt func(t *testing.T, path string)
+	}{
+		{
+			name: "deleted state file",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "truncated empty state file",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "null JSON state file",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte("null\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "empty object missing version",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unknown future version",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte(`{"version":2}`+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "zero version",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte(`{"version":0}`+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			storePath := filepath.Join(t.TempDir(), "revocations.json")
+			store, err := NewFileRevocationStore(storePath)
+			if err != nil {
+				t.Fatalf("NewFileRevocationStore failed: %v", err)
+			}
+			// Verify constructor initialized a valid versioned file on disk.
+			if _, err := os.Stat(storePath); err != nil {
+				t.Fatalf("expected initialized state file on disk: %v", err)
+			}
+
+			tm, err := NewTokenManager(testSigningKey, WithRevocationStore(store))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := Binding{PodID: "warm-1", PodUID: "uid-1", SessionID: "sess-1", ToolsetDigest: testToolsetDigest}
+			tok, _, err := tm.Issue(IssueRequest{
+				PodID: b.PodID, PodUID: b.PodUID, SessionID: b.SessionID, ToolsetDigest: b.ToolsetDigest, TTL: 10 * time.Minute,
+			}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tm.ReclaimPod(b.PodUID, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tm.Verify(tok, b, now); !errors.Is(err, ErrTokenRevoked) {
+				t.Fatalf("expected token revoked before corruption, got %v", err)
+			}
+
+			// Corrupt or delete the state file; revoked token MUST fail closed!
+			tc.corrupt(t, storePath)
+
+			if _, err := tm.Verify(tok, b, now); !errors.Is(err, ErrTokenRevoked) {
+				t.Fatalf("expected Verify to fail closed with ErrTokenRevoked after %s, got %v", tc.name, err)
+			}
+			if _, _, err := tm.Issue(IssueRequest{
+				PodID: "warm-2", PodUID: "uid-2", SessionID: "sess-2", ToolsetDigest: testToolsetDigest, TTL: 10 * time.Minute,
+			}, now); !errors.Is(err, ErrTokenRevoked) {
+				t.Fatalf("expected Issue to fail closed with ErrTokenRevoked after %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestNoStorageBackendHardcoding(t *testing.T) {
 	forbidden := []string{
 		"hoard" + "db",

@@ -1,6 +1,7 @@
 package warmpool
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -232,6 +233,9 @@ type FileRevocationStore struct {
 }
 
 // NewFileRevocationStore creates a durable POSIX file-backed RevocationStore at path.
+// If the state file does not yet exist, it atomically initializes a valid versioned
+// state file (version 1) under an exclusive flock. Once initialized, missing, empty,
+// corrupt, or unknown-version state files fail closed on every operation.
 func NewFileRevocationStore(path string) (*FileRevocationStore, error) {
 	cleaned := strings.TrimSpace(path)
 	if cleaned == "" {
@@ -244,10 +248,21 @@ func NewFileRevocationStore(path string) (*FileRevocationStore, error) {
 	if fi, err := os.Stat(cleaned); err == nil && fi.IsDir() {
 		return nil, fmt.Errorf("revocation store path %q must not be a directory", cleaned)
 	}
-	return &FileRevocationStore{
+	store := &FileRevocationStore{
 		path:     cleaned,
 		lockPath: cleaned + ".lock",
-	}, nil
+	}
+	if err := store.withFileLock(true, func() error {
+		if _, err := os.Stat(store.path); errors.Is(err, os.ErrNotExist) {
+			return store.writeStateLocked(newEmptyFileRevocationState())
+		} else if err != nil {
+			return fmt.Errorf("stat revocation store %q: %w", store.path, err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 func (s *FileRevocationStore) withFileLock(exclusive bool, fn func() error) error {
@@ -277,17 +292,21 @@ func (s *FileRevocationStore) withFileLock(exclusive bool, fn func() error) erro
 func (s *FileRevocationStore) readStateLocked() (fileRevocationState, error) {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return newEmptyFileRevocationState(), nil
-		}
 		return fileRevocationState{}, fmt.Errorf("read revocation store %q: %w", s.path, err)
 	}
-	if len(strings.TrimSpace(string(data))) == 0 {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		return fileRevocationState{}, fmt.Errorf("revocation store %q is empty/corrupt", s.path)
 	}
+	if trimmed[0] != '{' {
+		return fileRevocationState{}, fmt.Errorf("revocation store %q must contain a JSON object", s.path)
+	}
 	var st fileRevocationState
-	if err := json.Unmarshal(data, &st); err != nil {
+	if err := json.Unmarshal(trimmed, &st); err != nil {
 		return fileRevocationState{}, fmt.Errorf("parse revocation store %q: %w", s.path, err)
+	}
+	if st.Version != 1 {
+		return fileRevocationState{}, fmt.Errorf("revocation store %q has unsupported or missing version %d (expected 1)", s.path, st.Version)
 	}
 	if st.Tokens == nil {
 		st.Tokens = make(map[string]tokenRevocationEntry)
@@ -297,9 +316,6 @@ func (s *FileRevocationStore) readStateLocked() (fileRevocationState, error) {
 	}
 	if st.Sessions == nil {
 		st.Sessions = make(map[string]time.Time)
-	}
-	if st.Version == 0 {
-		st.Version = 1
 	}
 	return st, nil
 }

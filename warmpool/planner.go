@@ -4,6 +4,9 @@
 package warmpool
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -24,9 +27,16 @@ const (
 	ActionDrainAndReclaim = "drain_and_reclaim"
 )
 
-// ErrStalePlan is returned by Planner.Apply when attempting to commit a ShiftPlan
-// with a generation older than or equal to the already-applied generation.
-var ErrStalePlan = errors.New("stale shift plan")
+var (
+	// ErrStalePlan is returned by Planner.Apply when attempting to commit a ShiftPlan
+	// that is stale, superseded, or overlapping with an already-applied generation.
+	ErrStalePlan = errors.New("stale shift plan")
+
+	// ErrInvalidPlan is returned by Planner.Apply when attempting to commit a ShiftPlan
+	// that was not issued by this planner for the current generation, was tampered with,
+	// or violates target/pool bounds.
+	ErrInvalidPlan = errors.New("invalid shift plan")
+)
 
 // ToolsetBounds defines optional per-toolset warm-pod limits.
 type ToolsetBounds struct {
@@ -128,6 +138,7 @@ type PoolAction struct {
 
 // ShiftPlan is the deterministic output of Planner.Plan.
 type ShiftPlan struct {
+	PlanID       string       `json:"planId,omitempty"`
 	Generation   uint64       `json:"generation"`
 	Timestamp    time.Time    `json:"timestamp"`
 	WindowStart  time.Time    `json:"windowStart"`
@@ -137,6 +148,12 @@ type ShiftPlan struct {
 	Actions      []PoolAction `json:"actions"`
 	ScalingUp    []string     `json:"scalingUp,omitempty"`
 	Draining     []string     `json:"draining,omitempty"`
+}
+
+type issuedPlan struct {
+	generation uint64
+	planID     string
+	digest     string
 }
 
 type demandEvent struct {
@@ -149,6 +166,7 @@ type demandEvent struct {
 // warm-pod shift plans with hysteresis and cooldown protection.
 type Planner struct {
 	mu           sync.Mutex
+	instanceID   string
 	cfg          Config
 	events       []demandEvent
 	current      map[string]int
@@ -156,6 +174,7 @@ type Planner struct {
 	knownToolset map[string]struct{}
 	planSeq      uint64
 	appliedGen   uint64
+	latestPlan   *issuedPlan
 }
 
 // NewPlanner constructs a validated warm-pod popularity planner.
@@ -163,7 +182,12 @@ func NewPlanner(cfg Config, initial map[string]int) (*Planner, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	var idBuf [16]byte
+	if _, err := rand.Read(idBuf[:]); err != nil {
+		return nil, fmt.Errorf("generate planner instance id: %w", err)
+	}
 	p := &Planner{
+		instanceID:   hex.EncodeToString(idBuf[:]),
 		cfg:          cfg,
 		current:      make(map[string]int, len(initial)),
 		lastShiftAt:  make(map[string]time.Time),
@@ -355,7 +379,7 @@ func (p *Planner) Plan(now time.Time) ShiftPlan {
 	}
 
 	p.planSeq++
-	return ShiftPlan{
+	plan := ShiftPlan{
 		Generation:   p.planSeq,
 		Timestamp:    now,
 		WindowStart:  windowStart,
@@ -366,17 +390,92 @@ func (p *Planner) Plan(now time.Time) ShiftPlan {
 		ScalingUp:    scalingUp,
 		Draining:     draining,
 	}
+	dig := computePlanDigest(p.instanceID, plan)
+	plan.PlanID = "plan-" + dig[:24]
+	p.latestPlan = &issuedPlan{
+		generation: plan.Generation,
+		planID:     plan.PlanID,
+		digest:     dig,
+	}
+	return plan
+}
+
+func computePlanDigest(instanceID string, plan ShiftPlan) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "instance=%s\ngen=%d\nts=%d\nws=%d\nwe=%d\ntc=%d\ntt=%d\n",
+		instanceID,
+		plan.Generation,
+		plan.Timestamp.UnixNano(),
+		plan.WindowStart.UnixNano(),
+		plan.WindowEnd.UnixNano(),
+		plan.TotalCurrent,
+		plan.TotalTarget,
+	)
+	for _, a := range plan.Actions {
+		fmt.Fprintf(h, "a:%s|%s|%d|%d|%d|%d|%t|%s\n",
+			a.Toolset, a.Action, a.Current, a.Target, a.Delta, a.Demand, a.CooldownActive, a.Reason,
+		)
+	}
+	fmt.Fprintf(h, "up=%s\ndrain=%s\n", strings.Join(plan.ScalingUp, ","), strings.Join(plan.Draining, ","))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Apply commits a ShiftPlan to the planner's current state and records shift
-// timestamps for cooldown tracking. It rejects stale plans whose Generation is
-// less than or equal to the already-applied generation.
+// timestamps for cooldown tracking. It rejects forged, mutated, out-of-bounds,
+// negative-target, stale, or overlapping plans.
 func (p *Planner) Apply(plan ShiftPlan) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if plan.Generation == 0 || plan.Generation <= p.appliedGen {
 		return fmt.Errorf("%w: plan generation %d <= applied generation %d", ErrStalePlan, plan.Generation, p.appliedGen)
 	}
+
+	// Validate target counts and bounds explicitly before checking issued-plan identity.
+	sumTarget := 0
+	seen := make(map[string]struct{}, len(plan.Actions))
+	for _, act := range plan.Actions {
+		if strings.TrimSpace(act.Toolset) == "" {
+			return fmt.Errorf("%w: action has empty toolset name", ErrInvalidPlan)
+		}
+		if _, dup := seen[act.Toolset]; dup {
+			return fmt.Errorf("%w: duplicate action for toolset %q", ErrInvalidPlan, act.Toolset)
+		}
+		seen[act.Toolset] = struct{}{}
+		if act.Target < 0 {
+			return fmt.Errorf("%w: toolset %q has negative target %d", ErrInvalidPlan, act.Toolset, act.Target)
+		}
+		minB := p.toolsetMin(act.Toolset)
+		maxB := p.toolsetMax(act.Toolset)
+		if act.Target < minB || act.Target > maxB {
+			return fmt.Errorf("%w: toolset %q target %d out of bounds [%d, %d]", ErrInvalidPlan, act.Toolset, act.Target, minB, maxB)
+		}
+		sumTarget += act.Target
+	}
+	if sumTarget != plan.TotalTarget {
+		return fmt.Errorf("%w: sum of action targets (%d) != totalTarget (%d)", ErrInvalidPlan, sumTarget, plan.TotalTarget)
+	}
+	if sumTarget < p.cfg.MinTotal || sumTarget > p.cfg.MaxTotal {
+		return fmt.Errorf("%w: totalTarget %d out of pool bounds [%d, %d]", ErrInvalidPlan, sumTarget, p.cfg.MinTotal, p.cfg.MaxTotal)
+	}
+
+	// Verify this exact plan was issued by this planner for the current generation.
+	if p.latestPlan == nil {
+		if plan.Generation <= p.planSeq {
+			return fmt.Errorf("%w: plan generation %d was invalidated by an earlier apply", ErrStalePlan, plan.Generation)
+		}
+		return fmt.Errorf("%w: plan generation %d was not issued by this planner", ErrInvalidPlan, plan.Generation)
+	}
+	if plan.Generation < p.latestPlan.generation {
+		return fmt.Errorf("%w: plan generation %d superseded by generation %d", ErrStalePlan, plan.Generation, p.latestPlan.generation)
+	}
+	if plan.Generation != p.latestPlan.generation {
+		return fmt.Errorf("%w: plan generation %d was not issued by this planner (current %d)", ErrInvalidPlan, plan.Generation, p.latestPlan.generation)
+	}
+	gotDigest := computePlanDigest(p.instanceID, plan)
+	if plan.PlanID == "" || plan.PlanID != p.latestPlan.planID || gotDigest != p.latestPlan.digest {
+		return fmt.Errorf("%w: plan does not match the issued plan for generation %d", ErrInvalidPlan, plan.Generation)
+	}
+
 	for _, act := range plan.Actions {
 		p.knownToolset[act.Toolset] = struct{}{}
 		p.current[act.Toolset] = act.Target
@@ -385,6 +484,7 @@ func (p *Planner) Apply(plan ShiftPlan) error {
 		}
 	}
 	p.appliedGen = plan.Generation
+	p.latestPlan = nil
 	return nil
 }
 

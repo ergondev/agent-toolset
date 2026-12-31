@@ -383,6 +383,92 @@ func TestPlannerStalePlanApplyRejected(t *testing.T) {
 	}
 }
 
+func TestPlannerApplyRejectsForgedNegativeAndOverlappingPlans(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	cfg := Config{
+		Window:   10 * time.Minute,
+		MinTotal: 1,
+		MaxTotal: 6,
+		Cooldown: 5 * time.Minute,
+		ToolsetBounds: map[string]ToolsetBounds{
+			"a": {Min: 0, Max: 4},
+			"b": {Min: 0, Max: 4},
+		},
+	}
+	p, err := NewPlanner(cfg, map[string]int{"a": 1, "b": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.RecordWeight("a", 4, t0)
+	validPlan := p.Plan(t0)
+
+	// 1. Forged plan not issued by this planner (never called Plan for gen 99).
+	forged := ShiftPlan{
+		PlanID:      "plan-forged",
+		Generation:  99,
+		Timestamp:   t0,
+		TotalTarget: 2,
+		Actions: []PoolAction{
+			{Toolset: "a", Action: ActionScaleUp, Current: 1, Target: 2, Delta: 1},
+		},
+	}
+	if err := p.Apply(forged); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("expected ErrInvalidPlan for forged plan, got %v", err)
+	}
+
+	// 2. Plan issued by a DIFFERENT Planner instance with identical config & demand.
+	other, err := NewPlanner(cfg, map[string]int{"a": 1, "b": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = other.RecordWeight("a", 4, t0)
+	otherPlan := other.Plan(t0)
+	if err := p.Apply(otherPlan); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("expected ErrInvalidPlan for plan from another planner, got %v", err)
+	}
+
+	// 3. Mutated plan with negative target count.
+	negPlan := validPlan
+	negPlan.Actions = append([]PoolAction(nil), validPlan.Actions...)
+	negPlan.Actions[0].Target = -2
+	if err := p.Apply(negPlan); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("expected ErrInvalidPlan for negative target, got %v", err)
+	}
+
+	// 4. Mutated plan exceeding per-toolset or pool MaxTotal bounds.
+	oobPlan := validPlan
+	oobPlan.Actions = append([]PoolAction(nil), validPlan.Actions...)
+	oobPlan.Actions[0].Target = 10
+	oobPlan.TotalTarget = 10
+	if err := p.Apply(oobPlan); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("expected ErrInvalidPlan for out-of-bounds target, got %v", err)
+	}
+
+	// 5. Mutated plan within bounds (e.g. changing Action to ActionHold to bypass cooldown).
+	tampered := validPlan
+	tampered.Actions = append([]PoolAction(nil), validPlan.Actions...)
+	tampered.Actions[0].Action = ActionHold
+	if err := p.Apply(tampered); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("expected ErrInvalidPlan for tampered action on issued plan, got %v", err)
+	}
+
+	// 6. Overlapping plans: issuing s2 supersedes s1, so applying s1 is rejected.
+	_ = p.RecordWeight("b", 4, t0.Add(time.Minute))
+	s2 := p.Plan(t0.Add(time.Minute))
+	if err := p.Apply(validPlan); !errors.Is(err, ErrStalePlan) {
+		t.Fatalf("expected ErrStalePlan for superseded overlapping plan, got %v", err)
+	}
+
+	// Applying the latest valid plan s2 succeeds.
+	if err := p.Apply(s2); err != nil {
+		t.Fatalf("expected latest valid plan s2 to apply cleanly, got %v", err)
+	}
+	// Re-applying s2 or any plan for gen 2 fails closed.
+	if err := p.Apply(s2); !errors.Is(err, ErrStalePlan) {
+		t.Fatalf("expected ErrStalePlan on duplicate apply of s2, got %v", err)
+	}
+}
+
 func TestPlannerConfigValidationEdgeCases(t *testing.T) {
 	badConfigs := []struct {
 		name string
